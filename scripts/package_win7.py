@@ -1,24 +1,42 @@
 #!/usr/bin/env python3
 """
 Assemble Nova Lite Windows 7 SP1 x64 portable packages:
-  - release/nova-lite-win7-x64-lite-{version}.zip  (nova-lite.exe + ui/ + extensions/nova-chrome/)
-  - release/nova-lite-win7-x64-full-{version}.zip  (+ portable Supermium x64 under supermium/)
+  - release/nova-lite-win7-x64-lite-{version}.zip
+      nova-lite.exe + ui/ + extensions/nova-chrome/ + README.md
+  - release/nova-lite-win7-x64-full-{version}.zip
+      above + supermium/ (portable Supermium x64) + runtimes/node/ (Node 12.22.12 LTS x64)
+            + runtimes/python/ (Python 3.8.10 x64 + pip)
+
+Directory layout matches `backend/src/path_env.rs::bundled_runtime_path` (`runtimes/node`,
+`runtimes/python`, `runtimes/python/Scripts`) and `backend/src/launcher.rs` (`supermium/`).
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
+import stat
+import subprocess
 import sys
 import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path
 
-from check_win7_pe import parse_pe
+from check_win7_pe import audit_pe, parse_pe
 
 ROOT = Path(__file__).resolve().parent.parent
+
+# Final official Windows 7 SP1 x64 runtimes (verified PE Subsystem 6.00 & zero Win8+ imports).
+NODE_VERSION = "12.22.12"
+NODE_URL = f"https://nodejs.org/dist/v{NODE_VERSION}/node-v{NODE_VERSION}-win-x64.zip"
+NODE_SHA256 = "09639bac66d4dc4dd52179968209413ad4b7360e917dcbe8834052a4b936a087"
+
+PYTHON_VERSION = "3.8.10"
+PYTHON_URL = f"https://api.nuget.org/v3-flatcontainer/python/{PYTHON_VERSION}/python.{PYTHON_VERSION}.nupkg"
+PYTHON_SHA256 = "c63a2fc8fc62612b5abd391fda99ae1d90bad42ed8a9e99b1bd81c7ffdb4fefa"
 
 
 def read_version() -> str:
@@ -37,6 +55,226 @@ def read_version() -> str:
             if s.startswith("version ="):
                 return s.split("=", 1)[1].strip().strip('"')
     return "0.1.0"
+
+
+def download_verified(url: str, destination: Path, expected_sha256: str | None = None) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": "nova-lite-packager"})
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if token and "github.com" in url:
+        req.add_header("Authorization", f"Bearer {token}")
+
+    sha = hashlib.sha256()
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp, destination.open("wb") as out:
+            if not resp.geturl().startswith("https://"):
+                raise ValueError(f"Refusing non-HTTPS redirect: {resp.geturl()}")
+            total = 0
+            while chunk := resp.read(1024 * 1024):
+                total += len(chunk)
+                if total > 512 * 1024 * 1024:
+                    raise ValueError("Download exceeds 512 MiB safety cap")
+                sha.update(chunk)
+                out.write(chunk)
+        if expected_sha256 and sha.hexdigest().lower() != expected_sha256.lower():
+            raise ValueError(
+                f"SHA-256 mismatch for {url}: expected {expected_sha256}, got {sha.hexdigest()}"
+            )
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise
+
+
+def extract_subtree(archive: Path, prefix: str, destination: Path) -> None:
+    """Safely extract only `prefix` from a ZIP/nupkg into `destination`, rejecting unsafe paths."""
+    destination.mkdir(parents=True, exist_ok=False)
+    seen: set[str] = set()
+    total = 0
+    reserved = {
+        "con", "prn", "aux", "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+    with zipfile.ZipFile(archive, "r") as zf:
+        for member in zf.infolist():
+            name = member.filename
+            parts = name.rstrip("/").split("/")
+            if (
+                not name
+                or "\\" in name
+                or any(
+                    not p
+                    or p in (".", "..")
+                    or p.endswith((".", " "))
+                    or any(c in p for c in ':<>"|?*')
+                    or any(ord(c) < 32 for c in p)
+                    or p.split(".")[0].lower() in reserved
+                    for p in parts
+                )
+            ):
+                raise ValueError(f"Unsafe ZIP member path: {name!r}")
+            mode = member.external_attr >> 16
+            if stat.S_IFMT(mode) not in (0, stat.S_IFREG, stat.S_IFDIR):
+                raise ValueError(f"Unsupported ZIP entry mode for {name}")
+            key = name.rstrip("/").casefold()
+            if key in seen:
+                raise ValueError(f"Duplicate ZIP entry: {name}")
+            seen.add(key)
+            total += member.file_size
+            if total > 1024 * 1024 * 1024:
+                raise ValueError("Expanded archive exceeds 1 GiB limit")
+            if not name.startswith(prefix) or member.is_dir():
+                continue
+            relative = name[len(prefix):]
+            if not relative:
+                continue
+            out_path = destination / relative
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(member) as src, out_path.open("xb") as dst:
+                shutil.copyfileobj(src, dst)
+
+
+def prepare_python_runtime(py_dir: Path) -> None:
+    """Create relocatable python3.exe and Scripts/pip*.cmd wrappers for bundled Python 3.8.10."""
+    py_exe = py_dir / "python.exe"
+    if not py_exe.is_file():
+        raise FileNotFoundError(f"Missing python.exe in {py_dir}")
+    shutil.copyfile(py_exe, py_dir / "python3.exe")
+
+    scripts_dir = py_dir / "Scripts"
+    scripts_dir.mkdir(exist_ok=True)
+    for name in ("pip", "pip3", "pip3.8"):
+        (scripts_dir / f"{name}.exe").unlink(missing_ok=True)
+        (scripts_dir / f"{name}.cmd").write_text(
+            '@echo off\r\n"%~dp0..\\python.exe" -m pip %*\r\n',
+            encoding="utf-8",
+        )
+
+
+def validate_runtimes(runtimes_dir: Path) -> None:
+    node_dir = runtimes_dir / "node"
+    py_dir = runtimes_dir / "python"
+
+    required_node = (
+        "node.exe",
+        "npm.cmd",
+        "npx.cmd",
+        "node_modules/npm/bin/npm-cli.js",
+        "node_modules/npm/bin/npx-cli.js",
+    )
+    for rel in required_node:
+        p = node_dir / rel
+        if not p.is_file() or not p.stat().st_size:
+            raise ValueError(f"Incomplete bundled Node runtime: missing {rel}")
+
+    required_py = (
+        "python.exe",
+        "python3.exe",
+        "python3.dll",
+        "python38.dll",
+        "vcruntime140.dll",
+        "Lib/os.py",
+        "Lib/site-packages/pip/__init__.py",
+        "Scripts/pip.cmd",
+        "Scripts/pip3.cmd",
+        "Scripts/pip3.8.cmd",
+    )
+    for rel in required_py:
+        p = py_dir / rel
+        if not p.is_file() or not p.stat().st_size:
+            raise ValueError(f"Incomplete bundled Python runtime: missing {rel}")
+
+    # Verify x64 architecture & Win7 SP1 PE compatibility (UCRT allowed; zero Win8+ symbols / subsys <= 6.01)
+    key_binaries = [
+        node_dir / "node.exe",
+        py_dir / "python.exe",
+        py_dir / "python3.exe",
+        py_dir / "python38.dll",
+        py_dir / "python3.dll",
+        py_dir / "vcruntime140.dll",
+    ]
+    if (py_dir / "vcruntime140_1.dll").is_file():
+        key_binaries.append(py_dir / "vcruntime140_1.dll")
+    for bin_path in key_binaries:
+        info = parse_pe(bin_path)
+        viols = audit_pe(info, allow_ucrt=True, expected_machine=0x8664)
+        if viols:
+            raise ValueError(f"Bundled runtime {bin_path.name} failed Win7 PE check: {viols}")
+
+
+def smoke_test_runtimes(runtimes_dir: Path) -> None:
+    if os.name != "nt":
+        print("[SKIP] Runtime smoke test requires Windows host")
+        return
+
+    # Copy/run from a path containing spaces to verify relocatability of .cmd wrappers.
+    with tempfile.TemporaryDirectory(prefix="nova-rt-smoke-") as tmp:
+        relocated = Path(tmp) / "portable check" / "runtimes"
+        shutil.copytree(runtimes_dir, relocated)
+        node_dir = relocated / "node"
+        py_dir = relocated / "python"
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.upper().startswith(("PYTHON", "PIP_")) and k.upper() != "PATH"
+        }
+        env["PATH"] = os.pathsep.join(
+            (str(node_dir), str(py_dir / "Scripts"), str(py_dir), os.environ.get("PATH", ""))
+        )
+        # Match backend/src/path_env.rs defaults to confirm no ._pth isolation blocks UTF-8 mode.
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUTF8"] = "1"
+        commands = [
+            [str(node_dir / "node.exe"), "--version"],
+            ["cmd.exe", "/d", "/c", "npm.cmd", "--version"],
+            ["cmd.exe", "/d", "/c", "npx.cmd", "--version"],
+            [str(py_dir / "python.exe"), "-I", "--version"],
+            [str(py_dir / "python3.exe"), "-I", "--version"],
+            [
+                str(py_dir / "python.exe"),
+                "-c",
+                "import sys; assert sys.flags.utf8_mode == 1, sys.flags; print('UTF8-OK:你好Win7')",
+            ],
+            [str(py_dir / "python.exe"), "-I", "-m", "pip", "--version"],
+            ["cmd.exe", "/d", "/c", "pip.cmd", "--version"],
+            ["cmd.exe", "/d", "/c", "pip3.cmd", "--version"],
+        ]
+        for cmd in commands:
+            res = subprocess.run(
+                cmd,
+                cwd=relocated.parent,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+            )
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f"Bundled runtime smoke test failed: {cmd}\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+                )
+            print(f"[SMOKE OK] {' '.join(cmd)} -> {res.stdout.strip()}")
+
+
+def download_win7_runtimes(work_dir: Path) -> Path:
+    runtimes_dir = work_dir / "runtimes"
+    runtimes_dir.mkdir(parents=True, exist_ok=True)
+
+    node_archive = work_dir / f"node-v{NODE_VERSION}-win-x64.zip"
+    print(f"Downloading Win7 x64 Node.js v{NODE_VERSION}: {NODE_URL}")
+    download_verified(NODE_URL, node_archive, NODE_SHA256)
+    extract_subtree(node_archive, f"node-v{NODE_VERSION}-win-x64/", runtimes_dir / "node")
+
+    py_archive = work_dir / f"python.{PYTHON_VERSION}.nupkg"
+    print(f"Downloading Win7 x64 Python {PYTHON_VERSION} (PSF NuGet): {PYTHON_URL}")
+    download_verified(PYTHON_URL, py_archive, PYTHON_SHA256)
+    extract_subtree(py_archive, "tools/", runtimes_dir / "python")
+    prepare_python_runtime(runtimes_dir / "python")
+
+    validate_runtimes(runtimes_dir)
+    smoke_test_runtimes(runtimes_dir)
+    return runtimes_dir
 
 
 def add_tree(zf: zipfile.ZipFile, src_dir: Path, arc_prefix: str) -> int:
@@ -103,10 +341,7 @@ def download_latest_supermium(dest_dir: Path) -> Path:
     print(f"Downloading Supermium x64 portable: {name} ({url})")
     dest_dir.mkdir(parents=True, exist_ok=True)
     archive = dest_dir / name
-
-    dl_req = urllib.request.Request(url, headers={"User-Agent": "nova-lite-packager"})
-    with urllib.request.urlopen(dl_req, timeout=300) as resp, archive.open("wb") as out:
-        shutil.copyfileobj(resp, out, length=1024 * 1024)
+    download_verified(url, archive, expected_sha256=None)
 
     extract_dir = dest_dir / "extracted"
     if extract_dir.exists():
@@ -123,7 +358,9 @@ def build_zip(
     exe_path: Path,
     ui_dir: Path,
     ext_dir: Path,
+    *,
     supermium_dir: Path | None = None,
+    runtimes_dir: Path | None = None,
 ) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     staged = out_path.with_suffix(".zip.tmp")
@@ -141,6 +378,8 @@ def build_zip(
         if supermium_dir is not None:
             sm_root = resolve_supermium_root(supermium_dir)
             add_tree(zf, sm_root, "supermium")
+        if runtimes_dir is not None:
+            add_tree(zf, runtimes_dir, "runtimes")
 
     validate_zip(staged)
     staged.replace(out_path)
@@ -179,12 +418,23 @@ def main() -> int:
         "--supermium-dir",
         type=Path,
         default=None,
-        help="Path to extracted portable Supermium x64 directory (produces -full ZIP)",
+        help="Path to extracted portable Supermium x64 directory (included in -full ZIP)",
     )
     ap.add_argument(
         "--download-supermium",
         action="store_true",
-        help="Download latest portable Supermium x64 from GitHub Releases to build -full ZIP",
+        help="Download latest portable Supermium x64 from GitHub Releases for -full ZIP",
+    )
+    ap.add_argument(
+        "--runtimes-dir",
+        type=Path,
+        default=None,
+        help="Path to pre-staged runtimes/ directory containing node/ and python/ (included in -full ZIP)",
+    )
+    ap.add_argument(
+        "--download-runtimes",
+        action="store_true",
+        help=f"Download & verify Win7 x64 Node.js {NODE_VERSION} + Python {PYTHON_VERSION} for -full ZIP",
     )
     args = ap.parse_args()
 
@@ -199,16 +449,40 @@ def main() -> int:
 
     version = args.version.strip() or read_version()
     lite_zip = args.out_dir / f"nova-lite-win7-x64-lite-{version}.zip"
-    build_zip(lite_zip, args.exe, args.ui_dir, args.ext_dir, supermium_dir=None)
+    build_zip(lite_zip, args.exe, args.ui_dir, args.ext_dir)
 
-    if args.supermium_dir is not None:
-        full_zip = args.out_dir / f"nova-lite-win7-x64-full-{version}.zip"
-        build_zip(full_zip, args.exe, args.ui_dir, args.ext_dir, supermium_dir=args.supermium_dir)
-    elif args.download_supermium:
-        with tempfile.TemporaryDirectory(prefix="nova-lite-supermium-") as tmp:
-            sm_root = download_latest_supermium(Path(tmp))
+    want_full = (
+        args.supermium_dir is not None
+        or args.download_supermium
+        or args.runtimes_dir is not None
+        or args.download_runtimes
+    )
+    if want_full:
+        with tempfile.TemporaryDirectory(prefix="nova-lite-full-") as tmp:
+            work = Path(tmp)
+            sm_root: Path | None = None
+            if args.supermium_dir is not None:
+                sm_root = resolve_supermium_root(args.supermium_dir)
+            elif args.download_supermium:
+                sm_root = download_latest_supermium(work / "supermium")
+
+            rt_dir: Path | None = None
+            if args.runtimes_dir is not None:
+                validate_runtimes(args.runtimes_dir)
+                smoke_test_runtimes(args.runtimes_dir)
+                rt_dir = args.runtimes_dir
+            elif args.download_runtimes:
+                rt_dir = download_win7_runtimes(work / "rt")
+
             full_zip = args.out_dir / f"nova-lite-win7-x64-full-{version}.zip"
-            build_zip(full_zip, args.exe, args.ui_dir, args.ext_dir, supermium_dir=sm_root)
+            build_zip(
+                full_zip,
+                args.exe,
+                args.ui_dir,
+                args.ext_dir,
+                supermium_dir=sm_root,
+                runtimes_dir=rt_dir,
+            )
 
     return 0
 

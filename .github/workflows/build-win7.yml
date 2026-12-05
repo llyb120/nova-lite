@@ -2,14 +2,19 @@ name: Build Nova Lite (Win7 SP1 x64)
 
 on:
   push:
-    branches: [main, master]
+    branches: [master, main]
     tags: ["v*"]
   pull_request:
-    branches: [main, master]
+    branches: [master, main]
   workflow_dispatch:
     inputs:
       bundle_supermium:
         description: "Bundle portable Supermium x64 into nova-lite-win7-x64-full.zip"
+        type: boolean
+        required: false
+        default: true
+      bundle_runtimes:
+        description: "Bundle Win7 x64 Node.js 12.22.12 + Python 3.8.10 into nova-lite-win7-x64-full.zip"
         type: boolean
         required: false
         default: true
@@ -173,7 +178,7 @@ jobs:
           }
           $cfgTxt = Get-Content -Raw .cargo/config.toml
           if ($cfgTxt -notmatch 'getrandom_backend=\\"windows_legacy\\"' -or $cfgTxt -notmatch 'windows_slim_errors') {
-            $hits += "backend/.cargo/config.toml missing getrandom_backend=\"windows_legacy\" or windows_slim_errors!"
+            $hits += 'backend/.cargo/config.toml missing getrandom_backend="windows_legacy" or windows_slim_errors!'
           }
           if ($hits.Count -gt 0) {
             $hits | ForEach-Object { Write-Error $_ }
@@ -183,28 +188,44 @@ jobs:
 
       - name: Build release binary (MSVC + YY-Thunks + VC-LTL5)
         working-directory: backend
-        run: cargo build --release --target x86_64-pc-windows-msvc
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run Rust unit tests
         working-directory: backend
-        run: cargo test --target x86_64-pc-windows-msvc --lib
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test --target x86_64-pc-windows-msvc --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Enforce Win7 SP1 x64 PE Import Table & Subsystem gate
+        shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           python scripts/check_win7_pe.py backend/target/x86_64-pc-windows-msvc/release/nova-lite.exe --report release/pe-audit.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Package Win7 portable ZIPs (lite + optional Supermium full)
+      - name: Package Win7 portable ZIPs (lite + full with Supermium, Node 12.22.12 & Python 3.8.10)
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_BUNDLE_SUPERMIUM: ${{ inputs.bundle_supermium }}
+          INPUT_BUNDLE_RUNTIMES: ${{ inputs.bundle_runtimes }}
         run: |
           $ErrorActionPreference = "Stop"
-          $bundleFull = "${{ github.event_name == 'workflow_dispatch' && inputs.bundle_supermium || github.event_name == 'push' }}"
-          if ($bundleFull -eq "true" -or $bundleFull -eq "True") {
-            python scripts/package_win7.py --download-supermium
-          } else {
-            python scripts/package_win7.py
-          }
+          $pkgArgs = @("scripts/package_win7.py")
+          $includeSupermium = ($env:EVENT_NAME -eq "push") -or ($env:EVENT_NAME -eq "workflow_dispatch" -and $env:INPUT_BUNDLE_SUPERMIUM -eq "true")
+          $includeRuntimes = ($env:EVENT_NAME -eq "push") -or ($env:EVENT_NAME -eq "workflow_dispatch" -and $env:INPUT_BUNDLE_RUNTIMES -eq "true")
+          if ($includeSupermium) { $pkgArgs += "--download-supermium" }
+          if ($includeRuntimes) { $pkgArgs += "--download-runtimes" }
+          Write-Host "Running: python $($pkgArgs -join ' ')"
+          python @pkgArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload release artifacts & PE audit report
         uses: actions/upload-artifact@v4

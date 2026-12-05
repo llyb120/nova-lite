@@ -634,6 +634,8 @@ impl Connection {
             "ProgramFiles(x86)",
             "ProgramData",
             "COMSPEC",
+            "PYTHONIOENCODING",
+            "PYTHONUTF8",
         ] {
             if let Some(value) = std::env::var_os(key) {
                 cmd.env(key, value);

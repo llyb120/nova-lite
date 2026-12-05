@@ -287,20 +287,49 @@ fn merge_paths<'a>(groups: impl IntoIterator<Item = &'a OsStr>) -> Option<OsStri
 
 #[cfg(windows)]
 fn init_windows_process_path() {
-    if let Some(path) = windows_process_path(
+    let base = windows_process_path(
         std::env::var_os("PATH"),
         std::env::var_os("USERPROFILE").map(PathBuf::from),
         std::env::var_os("APPDATA").map(PathBuf::from),
         std::env::var_os("FNM_DIR").map(PathBuf::from),
         std::env::var_os("FNM_MULTISHELL_PATH").map(PathBuf::from),
-    ) {
-        let path = bundled_runtime_path(
-            &path,
-            std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(PathBuf::from)),
-        );
+    )
+    .unwrap_or_default();
+    let path = bundled_runtime_path(
+        &base,
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(PathBuf::from)),
+    );
+    if !path.is_empty() {
         std::env::set_var("PATH", path);
+    }
+    ensure_python_utf8_env();
+}
+
+/// Windows (especially Win7 GBK/CP936 locales) defaults Python 3.8 stdio/file I/O to the ANSI
+/// codepage unless `PYTHONIOENCODING` / `PYTHONUTF8` are set. Seed UTF-8 defaults when unset so
+/// bundled Python in `bash` tools and stdio MCP servers emits clean UTF-8 without overriding
+/// explicit user settings.
+#[cfg(any(windows, test))]
+fn python_utf8_defaults<F>(has_var: F) -> Vec<(&'static str, &'static str)>
+where
+    F: Fn(&str) -> bool,
+{
+    let mut missing = Vec::new();
+    if !has_var("PYTHONIOENCODING") {
+        missing.push(("PYTHONIOENCODING", "utf-8"));
+    }
+    if !has_var("PYTHONUTF8") {
+        missing.push(("PYTHONUTF8", "1"));
+    }
+    missing
+}
+
+#[cfg(windows)]
+fn ensure_python_utf8_env() {
+    for (key, value) in python_utf8_defaults(|k| std::env::var_os(k).is_some()) {
+        std::env::set_var(key, value);
     }
 }
 
@@ -940,6 +969,38 @@ mod tests {
         assert_eq!(
             parse_windows_proxy(1, "127.0.0.1:7890", "*.corp.internal;10.*", "http", "10.0.1.5", Some(80)),
             None
+        );
+    }
+
+    #[test]
+    fn python_utf8_defaults_seed_missing_vars_without_overriding_explicit_config() {
+        use super::python_utf8_defaults;
+        assert_eq!(
+            python_utf8_defaults(|_| false),
+            vec![("PYTHONIOENCODING", "utf-8"), ("PYTHONUTF8", "1")]
+        );
+        assert_eq!(
+            python_utf8_defaults(|k| k == "PYTHONIOENCODING"),
+            vec![("PYTHONUTF8", "1")]
+        );
+        assert_eq!(
+            python_utf8_defaults(|k| k == "PYTHONUTF8"),
+            vec![("PYTHONIOENCODING", "utf-8")]
+        );
+        assert!(python_utf8_defaults(|_| true).is_empty());
+    }
+
+    #[test]
+    fn bundled_runtimes_support_partial_install_and_empty_base_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("nova-lite");
+        let python = app.join("runtimes/python");
+        std::fs::create_dir_all(&python).unwrap();
+        std::fs::write(python.join("python.exe"), b"test").unwrap();
+        let path = bundled_runtime_path(OsStr::new(""), Some(app));
+        assert_eq!(
+            std::env::split_paths(&path).collect::<Vec<_>>(),
+            vec![python.join("Scripts"), python],
         );
     }
 }
