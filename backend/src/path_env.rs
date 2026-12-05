@@ -333,11 +333,15 @@ fn ensure_python_utf8_env() {
     }
 }
 
-// Resolve relative to Nova.exe, never the project cwd. Ordinary packages have no runtimes.
+// Resolve relative to nova-lite.exe, never the project cwd.
 #[cfg(any(windows, test))]
 fn bundled_runtime_path(current: &OsStr, app_dir: Option<PathBuf>) -> OsString {
     let mut paths = Vec::new();
     if let Some(root) = app_dir.map(|dir| dir.join("runtimes")) {
+        let bin = root.join("bin");
+        if bin.join("rg.exe").is_file() {
+            paths.push(bin);
+        }
         let node = root.join("node");
         if node.join("node.exe").is_file() {
             paths.push(node);
@@ -746,16 +750,34 @@ mod tests {
         let system = temp.path().join("system");
         let current = std::env::join_paths([&system]).unwrap();
         assert_eq!(bundled_runtime_path(&current, Some(app.clone())), current);
+        let bin = app.join("runtimes/bin");
         let node = app.join("runtimes/node");
         let python = app.join("runtimes/python");
-        for (dir, exe) in [(&node, "node.exe"), (&python, "python.exe")] {
+        for (dir, exe) in [(&bin, "rg.exe"), (&node, "node.exe"), (&python, "python.exe")] {
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join(exe), b"test").unwrap();
         }
         let path = bundled_runtime_path(&current, Some(app.clone()));
         assert_eq!(
             std::env::split_paths(&path).collect::<Vec<_>>(),
-            vec![node, python.join("Scripts"), python, system],
+            vec![bin, node, python.join("Scripts"), python, system],
+        );
+        assert_eq!(bundled_runtime_path(&path, Some(app)), path);
+    }
+
+    #[test]
+    fn bundled_rg_alone_is_prepended_in_lite_package() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("nova-lite");
+        let bin = app.join("runtimes/bin");
+        let system = temp.path().join("system");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("rg.exe"), b"test").unwrap();
+        let current = std::env::join_paths([&system]).unwrap();
+        let path = bundled_runtime_path(&current, Some(app.clone()));
+        assert_eq!(
+            std::env::split_paths(&path).collect::<Vec<_>>(),
+            vec![bin, system],
         );
         assert_eq!(bundled_runtime_path(&path, Some(app)), path);
     }

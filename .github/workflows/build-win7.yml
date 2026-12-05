@@ -209,7 +209,7 @@ jobs:
           python scripts/check_win7_pe.py backend/target/x86_64-pc-windows-msvc/release/nova-lite.exe --report release/pe-audit.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Package Win7 portable ZIPs (lite + full with Supermium, Node 12.22.12 & Python 3.8.10)
+      - name: Package Win7 portable ZIPs (lite + rg 14.1.0; full + Supermium, Node 12.22.12, Python 3.8.10)
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -218,7 +218,7 @@ jobs:
           INPUT_BUNDLE_RUNTIMES: ${{ inputs.bundle_runtimes }}
         run: |
           $ErrorActionPreference = "Stop"
-          $pkgArgs = @("scripts/package_win7.py")
+          $pkgArgs = @("scripts/package_win7.py", "--download-rg")
           $includeSupermium = ($env:EVENT_NAME -eq "push") -or ($env:EVENT_NAME -eq "workflow_dispatch" -and $env:INPUT_BUNDLE_SUPERMIUM -eq "true")
           $includeRuntimes = ($env:EVENT_NAME -eq "push") -or ($env:EVENT_NAME -eq "workflow_dispatch" -and $env:INPUT_BUNDLE_RUNTIMES -eq "true")
           if ($includeSupermium) { $pkgArgs += "--download-supermium" }

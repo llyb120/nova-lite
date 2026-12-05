@@ -38,7 +38,7 @@ nova-lite/
 ├── extensions/nova-chrome/  # Chrome / Supermium 操控扩展
 ├── scripts/
 │   ├── check_win7_pe.py     # Win7 PE 导入表与 Subsystem 6.01 硬门禁脚本
-│   └── package_win7.py      # 组装 lite / full（含便携 Supermium + Node 12.22.12 + Python 3.8.10）便携 ZIP
+│   └── package_win7.py      # 组装 lite（含 rg 14.1.0）与 full（再含便携 Supermium + Node 12.22.12 + Python 3.8.10）便携 ZIP
 └── .github/workflows/
     └── build-win7.yml       # GitHub Actions Win7 SP1 x64 自动构建、测试、门禁与打包
 ```
@@ -49,10 +49,11 @@ nova-lite/
 
 - **完整便携包**（`nova-lite-win7-x64-full-*.zip`）：开箱即用，解压后直接双击 `nova-lite.exe` 即可运行：
   - `supermium\chrome.exe`：便携版 Supermium x64（自动以独立 Profile 拉起 Nova Lite UI 窗口并供 Chrome 操控使用）；
+  - `runtimes\bin\rg.exe`：官方 Win7 原生 **ripgrep `14.1.0`** MSVC x64（静态 CRT、零 UCRT/零 Win8+ 依赖，供 `nova_tools_native` 代码检索与 `bash` 工具 `rg` / `rg --files` 开箱调用）；
   - `runtimes\node\`：官方 Win7 SP1 x64 终版 LTS **Node.js `v12.22.12`**（含 `npm` / `npx`）；
   - `runtimes\python\`：官方 Win7 SP1 x64 终版 **Python `3.8.10`**（含 `python3.exe`、`Lib/`、`vcruntime140.dll` 与 `Scripts\pip.cmd` / `pip3.cmd` / `pip3.8.cmd`）；
-  - 启动时 `nova-lite.exe` 自动将 `runtimes\node`、`runtimes\python\Scripts`、`runtimes\python` 前置注入进程 `PATH`，Lyra `bash` 工具与外部 MCP 可直接调用。
-- **精简包**（`nova-lite-win7-x64-lite-*.zip`）：仅含 `nova-lite.exe` + `ui\` + `extensions\nova-chrome\`，适合已装 Supermium / Node / Python 的环境。
+  - 启动时 `nova-lite.exe` 自动将 `runtimes\bin`、`runtimes\node`、`runtimes\python\Scripts`、`runtimes\python` 前置注入进程 `PATH`，Lyra 代码检索、`bash` 工具与外部 MCP 可直接调用。
+- **精简包**（`nova-lite-win7-x64-lite-*.zip`）：含 `nova-lite.exe` + `ui\` + `extensions\nova-chrome\` + `runtimes\bin\rg.exe`（ripgrep `14.1.0`），适合已装 Supermium / Node / Python 的环境。
 - **数据目录**：默认位于 `%USERPROFILE%\.nova-lite`，可通过环境变量 `NOVA_DATA_DIR` 覆盖。
 
 ### 常用启动参数与环境变量
@@ -87,7 +88,7 @@ $env:YY_THUNKS_OBJ  = "C:\path\to\YY-Thunks\objs\x64\YY_Thunks_for_Win7.obj"
 $env:VC_LTL_LIB_DIR = "C:\path\to\VC-LTL5\TargetPlatform\6.0.6000.0\lib\x64"
 cargo build --manifest-path backend/Cargo.toml --release --target x86_64-pc-windows-msvc
 python scripts/check_win7_pe.py backend/target/x86_64-pc-windows-msvc/release/nova-lite.exe
-python scripts/package_win7.py --download-supermium --download-runtimes
+python scripts/package_win7.py --download-rg --download-supermium --download-runtimes
 ```
 
 推送到 `master` / `main` 分支或在 GitHub Actions 手动触发 **`Build Nova Lite (Win7 SP1 x64)`** 工作流，将自动完成：
@@ -95,4 +96,4 @@ python scripts/package_win7.py --download-supermium --download-runtimes
 2. 校验 `cargo tree` 禁用依赖门禁（零 Tauri / `windows-core` / `windows-registry` / `windows-result` / `combase.dll` / `aws-lc-sys` / `native-tls`）；
 3. 编译 `nova-lite.exe` 与前端、运行 Rust 单元测试；
 4. 运行 `scripts/check_win7_pe.py` 强制校验 PE `Subsystem <= 6.01` 且零 Win8/10+ 导入；
-5. 下载并验证 SHA-256 + 冒烟测试 Win7 x64 Node.js `12.22.12` & Python `3.8.10`，打包产出 `nova-lite-win7-x64-lite-*.zip` 与 `nova-lite-win7-x64-full-*.zip`（含便携 Supermium x64 + Node + Python）及 `pe-audit.txt`。
+5. 下载并验证 SHA-256 + 冒烟测试 Win7 x64 **ripgrep `14.1.0`**（严格零 UCRT 门禁）、Node.js `12.22.12` & Python `3.8.10`，打包产出 `nova-lite-win7-x64-lite-*.zip`（含 `runtimes/bin/rg.exe`）与 `nova-lite-win7-x64-full-*.zip`（含便携 Supermium x64 + `rg` + Node + Python）及 `pe-audit.txt`。
