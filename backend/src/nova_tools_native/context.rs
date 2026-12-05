@@ -7376,16 +7376,15 @@ mod tests {
         )
         .unwrap();
 
-        let (rows, _) = rg_search(
+        let search = SearchSession::new(d.path());
+        let rows = search_text_scopes_until(
             d.path(),
             &["context_anchor".to_string()],
             false,
             false,
-            &[],
-            true,
             None,
-        )
-        .unwrap();
+            &search,
+        );
         assert!(
             rows.iter().any(|row| row.file == "src/visible.ts"),
             "{rows:?}"
@@ -7394,6 +7393,27 @@ mod tests {
             rows.iter().all(|row| row.file != "generated/bundle.mjs"),
             "{rows:?}"
         );
+
+        if rg_available(d.path()) {
+            let (rg_rows, _) = rg_search(
+                d.path(),
+                &["context_anchor".to_string()],
+                false,
+                false,
+                &[],
+                true,
+                None,
+            )
+            .unwrap();
+            assert!(
+                rg_rows.iter().any(|row| row.file == "src/visible.ts"),
+                "{rg_rows:?}"
+            );
+            assert!(
+                rg_rows.iter().all(|row| row.file != "generated/bundle.mjs"),
+                "{rg_rows:?}"
+            );
+        }
     }
 
     #[cfg(windows)]
@@ -7419,14 +7439,21 @@ mod tests {
     fn limited_command_caps_large_output() {
         let d = tempdir().unwrap();
         fs::write(d.path().join("many.txt"), "bounded-output\n".repeat(20_000)).unwrap();
-        let args = vec![
-            "-n".to_string(),
-            "bounded-output".to_string(),
-            "many.txt".to_string(),
-        ];
+        #[cfg(windows)]
+        let (program, args) = (
+            "cmd.exe",
+            vec![
+                "/D".to_string(),
+                "/C".to_string(),
+                "type".to_string(),
+                "many.txt".to_string(),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (program, args) = ("cat", vec!["many.txt".to_string()]);
         let output = run_command_until_limited(
             d.path(),
-            "rg",
+            program,
             &args,
             Some(Instant::now() + Duration::from_secs(2)),
             1024,
