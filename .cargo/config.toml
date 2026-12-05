@@ -1,0 +1,15 @@
+# Mirror of backend/.cargo/config.toml so invoking `cargo --manifest-path backend/Cargo.toml`
+# from the repository root ALSO activates Win7 compatibility cfg flags.
+# IMPORTANT: Keep target-scoped (never set getrandom_backend="windows_legacy" globally).
+
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "--cfg", "getrandom_backend=\"windows_legacy\"",
+    "--cfg", "windows_slim_errors",
+]
+
+[target.x86_64-pc-windows-gnu]
+rustflags = [
+    "--cfg", "getrandom_backend=\"windows_legacy\"",
+    "--cfg", "windows_slim_errors",
+]

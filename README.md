@@ -1,0 +1,93 @@
+# Nova Lite (Windows 7 SP1 x64 Edition)
+
+**Nova Lite** 是面向 **Windows 7 SP1 x64** 打造的精简独立版本：零 Tauri、零 WebView2、零 `combase.dll` / WinRT 依赖，采用 **纯 Rust 进程内核心 + 本地 HTTP/WS 服务 + 便携 Supermium `--app` 独立应用窗** 架构。
+
+## 核心能力（开箱即用）
+- **自带简易模式 + 服务端 Token 登录**：默认启用简易模式，登录后通过服务端自动下发模型与配置，免去繁琐的本地 Provider 手动配置；
+- **Nova 核心会话（Lyra 纯 Rust 引擎）**：支持流式对话、工具调用、上下文检索、附件/图片、工作区文件预览与 Git Diff、技能管理与用量统计；
+- **远控能力**：完整保留服务端 Token 通道（`relay` / `relay_socket`）与手机/网页远控（`remote`）及配对二维码；
+- **Chrome 操控**：优先对接便携/系统 **Supermium**（独立 Profile 隔离，附带 `extensions/nova-chrome` 扩展及无头浏览器实时预览）；
+- **Jianlai（剑来）桌面操控**：纯 `windows-sys 0.60` GDI `BitBlt` + Win7 原生 UIA 3.0 (`CUIAutomation`) + `SendInput` + 低级键鼠安全钩子（8ms 人类介入退让与 `Esc` 急停）。
+
+---
+
+## 目标机运行前提（Windows 7 SP1 x64）
+
+1. **系统版本**：Windows 7 **SP1 64 位（x64）**（CPU 需支持 SSE3，建议 8 GB 内存，最低 4 GB）。
+2. **必装系统补丁**（用于 Supermium / Chromium 沙箱与现代代码签名校验）：
+   - **KB4474419**（SHA-2 代码签名支持）
+   - **KB2533623** 或 **KB3063858**（安全 DLL 加载 API）
+3. **无需额外安装**：
+   - 无需安装 WebView2 Runtime；
+   - 无需安装 VC++ 2015–2022 运行库（CI 构建经 **VC-LTL5** 静态/系统 CRT 链接）；
+   - 无需折腾 Win7 Schannel TLS 1.2 注册表或更新系统根证书（全部 HTTPS/WSS 走内置 `rustls` + `ring` + `webpki-roots`）。
+
+---
+
+## 目录结构
+
+```text
+nova-lite/
+├── backend/                 # 纯 Rust 核心与本地 HTTP/WS 运行时壳（nova-lite.exe）
+│   ├── .cargo/config.toml   # getrandom windows_legacy + windows_slim_errors
+│   ├── app.manifest         # Win7-Win11 supportedOS + Common Controls v6 + DPI
+│   ├── build.rs             # MSVC YY-Thunks / VC-LTL5 / Subsystem 6.01 与 GNU manifest 嵌入
+│   └── src/
+├── frontend/                # 剥离非核心模块后的 SolidJS 前端 + src/platform-web 适配层
+├── extensions/nova-chrome/  # Chrome / Supermium 操控扩展
+├── scripts/
+│   ├── check_win7_pe.py     # Win7 PE 导入表与 Subsystem 6.01 硬门禁脚本
+│   └── package_win7.py      # 组装 lite / full（含便携 Supermium）便携 ZIP
+└── .github/workflows/
+    └── build-win7.yml       # GitHub Actions Win7 SP1 x64 自动构建、测试、门禁与打包
+```
+
+---
+
+## 快速使用（便携包）
+
+- **完整便携包**（`nova-lite-win7-x64-full-*.zip`）：解压后直接双击 `nova-lite.exe`，程序会自动使用同级 `supermium\chrome.exe` 启动独立 `--app` 窗口。
+- **精简包**（`nova-lite-win7-x64-lite-*.zip`）：若本机已安装 Supermium（或将便携版 Supermium 解压到 `supermium\` 目录，或设置 `NOVA_UI_BROWSER` 环境变量），双击 `nova-lite.exe` 即可运行。
+- **数据目录**：默认位于 `%USERPROFILE%\.nova-lite`，可通过环境变量 `NOVA_DATA_DIR` 覆盖。
+
+### 常用启动参数与环境变量
+- `--no-launch` / `NOVA_NO_LAUNCH=1`：仅启动本地后端服务并打印访问地址（不自动拉起浏览器窗口，适合调试与自动化测试）；
+- `--port <端口>` / `NOVA_PORT=<端口>`：指定监听端口（默认 `0` 随机端口）；
+- `--browser <路径>` / `NOVA_UI_BROWSER=<路径>`：指定 UI 壳浏览器可执行文件；
+- `NOVA_UI_DIR=<路径>`：覆盖前端静态资源目录（默认按 `<exe_dir>\ui` → `..\frontend\dist` 查找）。
+
+---
+
+## 本地开发与构建
+
+### 1. 前端构建
+```bash
+cd frontend
+npm ci
+npx tsc --noEmit
+npm run build
+```
+
+### 2. 后端检查与本地测试
+```bash
+cd backend
+cargo check
+cargo test --lib
+```
+
+### 3. 本地或 GitHub Actions 构建 Win7 SP1 x64 正式产物
+正式 Win7 产物要求使用 **MSVC (`x86_64-pc-windows-msvc`) + YY-Thunks + VC-LTL5**：
+```powershell
+$env:YY_THUNKS_OBJ  = "C:\path\to\YY-Thunks\objs\x64\YY_Thunks_for_Win7.obj"
+$env:VC_LTL_LIB_DIR = "C:\path\to\VC-LTL5\TargetPlatform\6.1.7600.0\lib\x64"
+cargo build --manifest-path backend/Cargo.toml --release --target x86_64-pc-windows-msvc
+python scripts/check_win7_pe.py backend/target/x86_64-pc-windows-msvc/release/nova-lite.exe
+python scripts/package_win7.py --download-supermium
+```
+
+推送到 `main` 分支或在 GitHub Actions 手动触发 **`Build Nova Lite (Win7 SP1 x64)`** 工作流，将自动完成：
+1. 下载并挂载 Chuyu-Team **YY-Thunks** 与 **VC-LTL5**；
+2. 校验 `cargo tree` 禁用依赖门禁（零 Tauri / `windows-core` / `combase.dll` / `aws-lc-sys` / `native-tls`）；
+3. 编译 `nova-lite.exe` 与前端、运行 Rust 单元测试；
+4. 运行 `scripts/check_win7_pe.py` 强制校验 PE `Subsystem <= 6.01` 且零 Win8/10+ 导入；
+5. 打包产出 `nova-lite-win7-x64-lite-*.zip` 与 `nova-lite-win7-x64-full-*.zip`（含便携 Supermium x64）及 `pe-audit.txt`。

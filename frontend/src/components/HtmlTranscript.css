@@ -1,0 +1,45 @@
+.html-transcript {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overflow-anchor: none;
+  overscroll-behavior: none;
+  scrollbar-gutter: stable;
+  color: var(--canvas-text, var(--text));
+  /* Use the same brighter foreground as the former canvas, including nested Markdown. */
+  --text: var(--canvas-text, #eaedf5);
+  --text-dim: var(--canvas-text-dim, #bcc5d4);
+  --text-muted: var(--canvas-text-muted, #909bad);
+  --text-faint: var(--canvas-text-faint, #727d90);
+  outline: none;
+}
+.html-transcript-space {
+  position: relative;
+  width: min(calc(100% + var(--transcript-gutter, 0px)), clamp(720px, 78vw, 980px));
+  margin-left: max(0px, calc((100% + var(--transcript-gutter, 0px) - clamp(720px, 78vw, 980px)) / 2));
+}
+.html-transcript-row {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  padding: 0 calc(clamp(14px, 3vw, 24px) + 10px);
+  display: flow-root;
+  /* Layout stays local, but do not paint-contain: menus and focus rings may escape. */
+  contain: layout style;
+}
+.html-transcript-loading { position: absolute; inset: 24px 34px auto; color: var(--text-faint); font-size: 13px; z-index: 1; }
+/* Fast switches resolve within a few frames: only reveal the loading text once it is a real wait, not a flash. */
+.html-transcript-loading, .html-transcript-empty[aria-busy="true"] { animation: html-transcript-loading-delay 200ms step-end both; }
+@keyframes html-transcript-loading-delay { from { visibility: hidden; } }
+.html-transcript-empty {
+  padding: 24px calc(clamp(14px, 3vw, 24px) + 10px);
+  color: var(--text-faint);
+  font-size: 13px;
+}
+.html-transcript ::highlight(transcript-search) { color: inherit; background: color-mix(in srgb, var(--yellow) 50%, transparent); }
+.html-transcript .transcript-search-hit { outline: 1px solid color-mix(in srgb, var(--yellow) 45%, transparent); outline-offset: 3px; }

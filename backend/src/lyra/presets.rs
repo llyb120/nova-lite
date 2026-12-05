@@ -1,0 +1,2421 @@
+//! 自适应 provider：config.jsonc 里只写 `"preset"` 与 apiKey，Base URL、模型列表与
+//! 每个模型的协议自动获得。模型列表拉取后缓存到 alkaid/models-cache.json，
+//! load_config 时合并进 provider.models（手写的同名模型覆盖缓存），下游解析无需感知。
+
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[path = "local_provider.rs"]
+mod local_provider;
+
+/// 订阅凭据只进入官方请求；不能沿用调用方可能跟随重定向的通用客户端。
+fn local_models_request(http: &reqwest::Client, provider: &Value, env: &std::collections::HashMap<String, String>) -> Result<reqwest::RequestBuilder, String> {
+    let source = provider["localAuth"].as_str();
+    let base = match source {
+        Some(source) => super::local_auth::endpoint(source)?,
+        None => provider["options"]["baseURL"].as_str().unwrap_or(""),
+    }.trim_end_matches('/');
+    let url = reqwest::Url::parse(base).map_err(|_| "本地 API 的 Base URL 无效")?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("本地 API 的 Base URL 必须使用 HTTP 或 HTTPS".into());
+    }
+    let local_http;
+    let http = if source.is_some() {
+        local_http = super::provider::local_api_client();
+        &local_http
+    } else { http };
+    let auth = source.map(|source| super::local_auth::credentials(source, env)).transpose()?;
+    let anthropic = source.map_or(provider["api"] == "anthropic-messages", |s| s == "claude-code");
+    let models_url = if anthropic && !base.ends_with("/v1") { format!("{base}/v1/models") } else { format!("{base}/models") };
+    let mut request = http.get(models_url).timeout(Duration::from_secs(30));
+    if source == Some("codex") {
+        // ponytail: Codex 目录按 CLI 版本返回；上游变更契约时同步升级此版本及离线样例。
+        request = request.query(&[("client_version", "0.134.0")]);
+    }
+    let key = auth.as_ref().map(|a| a.key.as_str()).unwrap_or_else(|| provider["options"]["apiKey"].as_str().unwrap_or(""));
+    if !key.is_empty() {
+        request = if anthropic && auth.is_none() { request.header("x-api-key", key) } else { request.bearer_auth(key) };
+    }
+    if anthropic { request = request.header("anthropic-version", "2023-06-01"); }
+    let headers = auth.as_ref().map(|a| &a.headers).or_else(|| provider["options"]["headers"].as_object());
+    if let Some(headers) = headers {
+        for (name, value) in headers {
+            if value.is_null() { continue; }
+            let value = value.as_str().ok_or("本地 API 请求头必须是字符串")?;
+            let name = reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| "本地 API 请求头名称无效")?;
+            let value = reqwest::header::HeaderValue::from_str(value).map_err(|_| "本地 API 请求头值无效")?;
+            request = request.header(name, value);
+        }
+    }
+    Ok(request)
+}
+
+async fn local_model_pages(request: reqwest::RequestBuilder, codex: bool) -> Result<Value, String> {
+    let mut entries = Vec::new();
+    let mut cursors = std::collections::HashSet::new();
+    let mut cursor = None;
+    let mut remaining_bytes = 16_usize * 1024 * 1024;
+    let mut pages = 0;
+    loop {
+        if pages == 1000 { return Err("模型列表超过 1000 页上限".into()); }
+        pages += 1;
+        let mut page = request.try_clone().ok_or("无法复制模型列表请求")?;
+        if let Some(cursor) = &cursor { page = page.query(&[("after_id", cursor)]); }
+        let mut response = page.send().await.map_err(|_| "无法连接本地配置的模型 API")?;
+        // error_for_status 不拒绝 3xx；禁止把重定向或错误正文当目录，也不回显可能含凭据的 URL/正文。
+        if !response.status().is_success() { return Err(format!("模型 API 返回 {}", response.status())); }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| "无法读取模型 API 响应")? {
+            // 按解压后的实际字节累计，不能信任 Content-Length，也不能先 json()/bytes() 全量分配。
+            remaining_bytes = remaining_bytes.checked_sub(chunk.len()).ok_or("模型列表累计响应超过 16 MiB 上限")?;
+            body.extend_from_slice(&chunk);
+        }
+        let page: Value = serde_json::from_slice(&body).map_err(|_| "模型 API 返回的 JSON 无效")?;
+        if codex {
+            for model in page["models"].as_array().ok_or("模型 API 缺少 models 列表")? {
+                if model["visibility"] == "hide" { continue; }
+                let mut entry = json!({ "id": model["slug"], "name": model["display_name"],
+                    "context_length": model["context_window"], "architecture": { "input_modalities": model["input_modalities"] } });
+                if let Some(levels) = model["supported_reasoning_levels"].as_array() {
+                    let efforts: Vec<&str> = levels.iter().filter_map(|level| level["effort"].as_str()).filter(|s| !s.trim().is_empty()).collect();
+                    entry["reasoning"] = json!(!efforts.is_empty());
+                    entry["reasoning_options"] = if efforts.is_empty() { json!([]) } else { json!([{ "type": "effort", "values": efforts }]) };
+                }
+                entries.push(entry);
+            }
+            break;
+        }
+        entries.extend(page["data"].as_array().ok_or("模型 API 缺少 data 列表")?.iter().cloned().map(|mut entry| {
+            if entry["name"].is_null() && entry["display_name"].is_string() { entry["name"] = entry["display_name"].clone(); }
+            entry
+        }));
+        if page["has_more"] != true { break; }
+        let next = page["last_id"].as_str().filter(|id| !id.is_empty()).ok_or("模型列表分页缺少 last_id")?;
+        if !cursors.insert(next.to_string()) { return Err("模型列表分页游标重复".to_string()); }
+        cursor = Some(next.to_string());
+    }
+    Ok(json!({ "data": entries }))
+}
+
+async fn fetch_local_models(http: &reqwest::Client, provider: Value, catalog: &mut Option<Value>, env: &std::collections::HashMap<String, String>) -> Result<Map<String, Value>, String> {
+    // 凭据读取是文件 IO/macOS 钥匙串（最长约 5s），不能阻塞 async 运行时。
+    let request = {
+        let (http, provider, env) = (http.clone(), provider.clone(), env.clone());
+        tokio::task::spawn_blocking(move || local_models_request(&http, &provider, &env)).await
+            .map_err(|_| "读取本地登录失败")??
+    };
+    let (list, meta) = tokio::join!(local_model_pages(request, provider["localAuth"] == "codex"), async {
+        if catalog.is_none() { get_json(http, "https://models.dev/api.json", "").await.ok() } else { None }
+    });
+    if let Some(meta) = meta { *catalog = Some(meta); }
+    // 失败交给统一刷新流程保留旧缓存，不能把完整列表缩回本地选中的一个模型。
+    Ok(convert_local(provider, "", &list?, catalog.as_ref())?["provider"]["models"].as_object().unwrap().clone())
+}
+
+fn claude_alias_family(id: &str) -> Option<&'static str> {
+    match id.strip_suffix("[1m]").unwrap_or(id) {
+        "sonnet" => Some("sonnet"),
+        "opus" | "opusplan" => Some("opus"),
+        "haiku" => Some("haiku"),
+        _ => None,
+    }
+}
+
+fn convert_local(mut provider: Value, selected: &str, list: &Value, catalog: Option<&Value>) -> Result<Value, String> {
+    let explicit = provider["models"].as_object().cloned().unwrap_or_default();
+    let claude = provider["localAuth"] == "claude-code";
+    let mut entries = list["data"].as_array().cloned().unwrap_or_default();
+    for id in explicit.keys() {
+        // CLI alias 不是 API 模型 ID；只能由成功拉取的真实目录生成映射。
+        if claude && claude_alias_family(id).is_some() { continue; }
+        if !entries.iter().any(|entry| entry["id"] == id.as_str()) { entries.push(json!({ "id": id })); }
+    }
+    let preset_id = PRESETS.iter().find(|p| provider["options"]["baseURL"].as_str()
+        .is_some_and(|url| !p.base_url.is_empty() && url.trim_end_matches('/') == p.base_url)).map(|p| p.id).unwrap_or("");
+    let mut models = convert(&json!({ "data": entries }), None, catalog, preset_id);
+    for (id, model) in &mut models {
+        if model["reasoning"] == true {
+            configure_reasoning(model, id, provider["api"].as_str().unwrap_or(DEFAULT_API), preset_id,
+                entries.iter().find(|entry| entry["id"] == id.as_str())
+                    .and_then(|entry| entry["reasoning_options"].as_array())
+                    .or_else(|| reasoning_catalog_model(catalog, id).and_then(|info| info["reasoning_options"].as_array())));
+        }
+    }
+    let mut explicit = explicit;
+    if claude {
+        for (alias, local) in &mut explicit {
+            let Some(family) = claude_alias_family(alias) else { continue };
+            // /v1/models 的 created_at 决定新旧，不能从版本号/日期后缀猜测未发布的模型。
+            let latest = entries.iter().filter_map(|entry| {
+                let id = entry["id"].as_str()?;
+                if !id.starts_with("claude-") || !id.split('-').any(|part| part == family) || !models.contains_key(id) { return None; }
+                let created = chrono::DateTime::parse_from_rfc3339(entry["created_at"].as_str()?).ok()?;
+                Some((created, id))
+            }).max_by_key(|(created, _)| *created);
+            if let Some((_, id)) = latest {
+                let mut model = models[id].clone();
+                model["localModel"] = json!(format!("{id}{}", if alias.ends_with("[1m]") { "[1m]" } else { "" }));
+                if alias.ends_with("[1m]") {
+                    if !model["limit"].is_object() { model["limit"] = json!({}); }
+                    model["limit"]["context"] = json!(1_000_000);
+                }
+                models.insert(alias.clone(), model);
+            }
+            // 旧缓存或手写 localModel 不能覆盖本次目录产生的映射。
+            if let Some(local) = local.as_object_mut() { local.remove("localModel"); }
+        }
+        explicit.retain(|id, _| claude_alias_family(id).is_none() || models.contains_key(id));
+    }
+    merge_local_models(&mut models, &explicit);
+    if models.is_empty() {
+        return Err("本地配置未指定模型，且 API 未返回可用模型；请在本地设置中指定完整模型 ID 后重试".into());
+    }
+    // 本地 CLI 明确选择了协议，所有导入模型沿用该协议。
+    for model in models.values_mut() { model.as_object_mut().unwrap().remove("api"); }
+    provider["models"] = json!(models);
+    let config = json!({ "model": format!("local/{selected}"), "provider": { "local": provider } });
+    let model = super::config::default_model(&config)?;
+    Ok(json!({ "provider": config["provider"]["local"], "model": model.strip_prefix("local/").unwrap() }))
+}
+
+fn merge_local_models(models: &mut Map<String, Value>, explicit: &Map<String, Value>) {
+    for (id, local) in explicit {
+        let model = models.entry(id.clone()).or_insert_with(|| json!({}));
+        for (field, value) in local.as_object().into_iter().flatten() {
+            if let Some(values) = value.as_object() {
+                let mut merged = model[field].as_object().cloned().unwrap_or_default();
+                merged.extend(values.clone());
+                model[field] = json!(merged);
+            } else { model[field] = value.clone(); }
+        }
+    }
+}
+
+struct Preset {
+    id: &'static str,
+    name: &'static str,
+    base_url: &'static str,
+    /// id 同时是 models.dev 的 provider id：多数厂商的 /models 不带协议、上下文与思考能力，靠它补齐。
+    models_dev: bool,
+}
+
+const fn preset(id: &'static str, name: &'static str, base_url: &'static str, models_dev: bool) -> Preset {
+    Preset { id, name, base_url, models_dev }
+}
+
+/// Base URL 取自 models.dev 各 provider 的 api 字段，离线时也能直接用。
+const PRESETS: &[Preset] = &[
+    preset("server-support", "server support", "", false),
+    preset("local-codex", "本地 Codex", "", false),
+    preset("local-claude-code", "本地 Claude Code", "", false),
+    preset("devin", "Devin（本地 API）", "", false),
+    preset("codebuddy", "CodeBuddy", "", false),
+    preset("commandcode", "Command Code", "https://api.commandcode.ai/provider/v1", false),
+    preset("opendesign", "OpenDesign", "https://amr-link.open-design.ai/v1", false),
+    preset("opencode", "OpenCode Zen", "https://opencode.ai/zen/v1", true),
+    preset("opencode-go", "OpenCode Go", "https://opencode.ai/zen/go/v1", true),
+    preset("deepseek", "DeepSeek", "https://api.deepseek.com", true),
+    preset("zhipuai", "智谱 GLM", "https://open.bigmodel.cn/api/paas/v4", true),
+    preset("zhipuai-coding-plan", "智谱 GLM Coding Plan", "https://open.bigmodel.cn/api/coding/paas/v4", true),
+    preset("zai", "Z.AI", "https://api.z.ai/api/paas/v4", true),
+    preset("zai-coding-plan", "Z.AI Coding Plan", "https://api.z.ai/api/coding/paas/v4", true),
+    preset("moonshotai-cn", "Kimi（Moonshot）", "https://api.moonshot.cn/v1", true),
+    preset("moonshotai", "Kimi（Moonshot 国际）", "https://api.moonshot.ai/v1", true),
+    preset("kimi-code-plan-cn", "Kimi For Coding", "https://api.kimi.com/coding/v1", true),
+    preset("alibaba-cn", "阿里云百炼", "https://dashscope.aliyuncs.com/compatible-mode/v1", true),
+    preset("alibaba-coding-plan-cn", "阿里云百炼 Coding Plan", "https://coding.dashscope.aliyuncs.com/v1", true),
+    preset("alibaba", "阿里云百炼（国际）", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", true),
+    preset("tencent-coding-plan", "腾讯云 Coding Plan", "https://api.lkeap.cloud.tencent.com/coding/v3", true),
+    preset("tencent-token-plan", "腾讯云 Token Plan", "https://api.lkeap.cloud.tencent.com/plan/v3", true),
+    preset("tencent-tokenhub", "腾讯 TokenHub", "https://tokenhub.tencentmaas.com/v1", true),
+    preset("volcengine", "火山方舟", "https://ark.cn-beijing.volces.com/api/v3", true),
+    preset("volcengine-coding-plan", "火山方舟 Coding Plan", "https://ark.cn-beijing.volces.com/api/coding/v3", true),
+    preset("minimax-cn", "MiniMax", "https://api.minimax.cn/anthropic/v1", true),
+    preset("siliconflow-cn", "硅基流动", "https://api.siliconflow.cn/v1", true),
+    preset("openrouter", "OpenRouter", "https://openrouter.ai/api/v1", true),
+    preset("openai-compatible", "OpenAI 兼容", "", false),
+];
+
+/// 设置页的预设下拉：[{ id, name, baseURL }]。
+pub(crate) fn list() -> Value {
+    PRESETS.iter().map(|p| json!({ "id": p.id, "name": p.name, "baseURL": p.base_url, "local": local_source(p.id).is_some() })).collect()
+}
+
+/// 登录型预设当前是否可用；CodeBuddy 仅用 Nova 登录，其它预设可复用 CLI。
+pub(crate) fn login_status(preset: &str, nova_root: &Path) -> Result<(), String> {
+    let source = local_source(preset).ok_or("该服务商不需要登录")?;
+    resolve_local(&json!({}), source, &super::config::process_env(), nova_root).map(|_| ())
+}
+
+/// 网页登录第一步：返回 { state, url }。
+pub(crate) async fn login_start(preset: &str, site: &str) -> Result<Value, String> {
+    match preset {
+        "codebuddy" => super::codebuddy_provider::login_start(site).await,
+        "devin" => super::devin_provider::login_start().await,
+        _ => Err("该服务商暂不支持在 Nova 里登录".into()),
+    }
+}
+
+/// 网页登录轮询：完成并保存后返回 true。
+/// pasted：Devin 未自动收到回调时，用户粘贴的跳转地址。
+pub(crate) async fn login_poll(preset: &str, site: &str, state: &str, pasted: Option<&str>, nova_root: &Path) -> Result<bool, String> {
+    match preset {
+        "codebuddy" => super::codebuddy_provider::login_poll(nova_root, site, state).await,
+        "devin" => super::devin_provider::login_poll(nova_root, state, pasted).await,
+        _ => Err("该服务商暂不支持在 Nova 里登录".into()),
+    }
+}
+
+fn local_source(preset: &str) -> Option<&str> {
+    match preset {
+        "server-support" => Some("server-support"),
+        "local-codex" => Some("codex"),
+        "local-claude-code" => Some("claude-code"),
+        "devin" => Some("devin"),
+        "codebuddy" => Some("codebuddy"),
+        _ => None,
+    }
+}
+
+fn resolve_local(provider: &Value, source: &str, env: &std::collections::HashMap<String, String>, nova_root: &Path) -> Result<Value, String> {
+    let mut local = if source == "server-support" {
+        let settings = crate::settings::Settings::load(&nova_root.to_path_buf());
+        let server = crate::relay::resolve_relay_server(&settings.relay_server);
+        let token = settings.relay_token.trim();
+        if server.is_empty() || token.is_empty() {
+            return Err("请先在团队设置中保存中转地址和团队 token".into());
+        }
+        let url = reqwest::Url::parse(&server).map_err(|_| "团队中转地址无效")?;
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() || url.query().is_some() || url.fragment().is_some() {
+            return Err("团队中转地址必须是 HTTP(S) 地址，不能包含查询参数或片段".into());
+        }
+        json!({ "name": "server support", "api": DEFAULT_API,
+            "relayServer": server, "options": { "baseURL": format!("{server}/cc"), "apiKey": token }, "models": {} })
+    } else if source == "devin" {
+        super::devin_provider::load(nova_root, env)?
+    } else if source == "codebuddy" {
+        super::codebuddy_provider::load(nova_root, env)?
+    } else {
+        local_provider::load(source, env)?.0
+    };
+    let subscription = local["localAuth"].is_string();
+    let mut options = local["options"].as_object().cloned().unwrap_or_default();
+    let mut headers = options.get("headers").and_then(Value::as_object).cloned().unwrap_or_default();
+    if let Some(explicit) = provider["options"].as_object() {
+        // Key 始终跟随本地认证；订阅的官方地址/请求头也只能来自 load。
+        options.extend(explicit.iter().filter(|(key, _)| key.as_str() != "apiKey"
+            && !(subscription && matches!(key.as_str(), "baseURL" | "baseUrl" | "headers"))).map(|(k, v)| (k.clone(), v.clone())));
+        if !subscription {
+            if let Some(explicit) = explicit.get("headers").and_then(Value::as_object) { headers.extend(explicit.clone()); }
+        }
+    }
+    options.insert("headers".into(), json!(headers));
+    let models = local["models"].clone();
+    if let Some(explicit) = provider.as_object() {
+        // localAuth 必须由本次 load 决定；切回自定义 API 时丢弃旧标记，不能带着订阅 token 直连。
+        local.as_object_mut().unwrap().extend(explicit.iter().filter(|(key, _)| key.as_str() != "localAuth"
+            && !(subscription && key.as_str() == "api")).map(|(k, v)| (k.clone(), v.clone())));
+    }
+    local["options"] = json!(options);
+    local["models"] = json!(models);
+    if local["localAuth"] == "claude-code" {
+        // 手写 alias 也需要目录映射，但不导入其它旧缓存模型作为显式模型。
+        if let Some(explicit) = provider["models"].as_object() {
+            let aliases = explicit.iter().filter(|(id, _)| claude_alias_family(id).is_some()).map(|(id, model)| (id.clone(), model.clone())).collect();
+            merge_local_models(local["models"].as_object_mut().unwrap(), &aliases);
+        }
+        for model in local["models"].as_object_mut().unwrap().values_mut() {
+            if let Some(model) = model.as_object_mut() { model.remove("localModel"); }
+        }
+    }
+    if matches!(source, "devin" | "codebuddy") { local["api"] = json!(source); }
+    super::config::resolve_config_env(&local, env)
+}
+
+const CACHE_TTL_SECS: u64 = 6 * 3600;
+const DEFAULT_API: &str = "openai-completions";
+
+fn preset_of(provider: &Value) -> Option<&'static Preset> {
+    let id = provider.get("preset")?.as_str()?;
+    let id = if id == "workbuddy" { "codebuddy" } else { id };
+    PRESETS.iter().find(|preset| preset.id == id)
+}
+
+pub(crate) fn cache_path(nova_root: &Path) -> PathBuf {
+    nova_root.join("alkaid").join("models-cache.json")
+}
+
+fn read_cache(nova_root: &Path) -> Value {
+    std::fs::read_to_string(cache_path(nova_root))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+/// 补齐预设 provider 的默认值并合并缓存的模型（同步，供 load_config 调用）。
+pub(crate) fn expand(config: &mut Value, nova_root: &Path) {
+    let Some(providers) = config.get_mut("provider").and_then(Value::as_object_mut) else {
+        return;
+    };
+    // Retired subscription configs must not fall through to the generic HTTP transport.
+    providers.retain(|_, provider| provider["preset"] != "antigravity" && provider["api"] != "antigravity");
+    let cache = read_cache(nova_root);
+    let env = super::config::process_env();
+    for (id, provider) in providers.iter_mut() {
+        let explicit = provider["models"].as_object().cloned().unwrap_or_default();
+        let Some(preset) = preset_of(provider) else {
+            super::config::apply_context_rules(provider, &explicit);
+            continue;
+        };
+        if let Some(source) = local_source(preset.id) {
+            match resolve_local(provider, source, &env, nova_root) {
+                Ok(mut local) => {
+                    let mut models = cache[id.as_str()]["models"].as_object().cloned().unwrap_or_default();
+                    merge_local_models(&mut models, local["models"].as_object().unwrap());
+                    if local["localAuth"] == "claude-code" {
+                        let mut explicit = explicit.clone();
+                        for (id, model) in &mut explicit {
+                            if claude_alias_family(id).is_some() {
+                                if let Some(model) = model.as_object_mut() { model.remove("localModel"); }
+                            }
+                        }
+                        merge_local_models(&mut models, &explicit);
+                        // 未获取目录的 alias 保留选择，但没有 localModel；stream 必须拒绝而非发送 alias。
+                    } else {
+                        // 迁移项只声明原模型/档位；不能用这个稀疏定义抹掉目录中的模态和限额。
+                        merge_local_models(&mut models, &explicit);
+                    }
+                    // 团队中转路径/预设由服务端 /v2/provider 告知（旧服务端无该接口时沿用 /cc）。
+                    if let Some(server) = local["relayServer"].as_str().map(str::to_string) {
+                        if let Some(path) = cache[id.as_str()]["relayPath"].as_str().filter(|p| !p.trim().is_empty()) {
+                            local["options"]["baseURL"] = json!(format!("{server}{path}"));
+                        }
+                        if let Some(preset_name) = cache[id.as_str()]["relayPreset"].as_str().filter(|p| !p.trim().is_empty()) {
+                            local["relayPreset"] = json!(preset_name);
+                        }
+                        if let Some(api_name) = cache[id.as_str()]["relayApi"].as_str().filter(|a| !a.trim().is_empty()) {
+                            local["api"] = json!(api_name);
+                        }
+                        for model in models.values_mut() {
+                            if let Some(path) = model["relayPath"].as_str() {
+                                model["options"]["baseURL"] = json!(format!("{server}{path}"));
+                            }
+                        }
+                    }
+                    local["models"] = json!(models);
+                    super::config::apply_context_rules(&mut local, &explicit);
+                    *provider = local;
+                }
+                Err(error) => {
+                    eprintln!("[lyra] {id}：{error}");
+                    provider["models"] = json!({});
+                }
+            }
+            continue;
+        }
+        let Some(object) = provider.as_object_mut() else { continue };
+        object.entry("name").or_insert_with(|| json!(preset.name));
+        object.entry("api").or_insert_with(|| json!(DEFAULT_API));
+        let options = object.entry("options").or_insert_with(|| json!({}));
+        if !preset.base_url.is_empty()
+            && options.get("baseURL").or_else(|| options.get("baseUrl")).and_then(Value::as_str).unwrap_or("").is_empty()
+        {
+            options["baseURL"] = json!(preset.base_url);
+        }
+        let mut models = cache.pointer(&format!("/{id}/models")).and_then(Value::as_object).cloned().unwrap_or_default();
+        models.extend(explicit.clone());
+        if preset.id == "opendesign" {
+            align_opendesign_eco(&mut models);
+        }
+        object.insert("models".into(), Value::Object(models));
+        super::config::apply_context_rules(provider, &explicit);
+    }
+}
+
+/// OpenDesign 的 eco 是同族 `deepseek-v4.1-flash` 的廉价后端，上游目录却没给它任何能力
+/// （连 name 都空，也没有图片模态），于是被当成纯文本模型、附件图片被换掉。整条按 v4.1-flash
+/// 对齐，只留它自己的名字；缓存的与手写的条目都适用。
+fn align_opendesign_eco(models: &mut Map<String, Value>) {
+    let Some(base) = models.get("deepseek-v4.1-flash").cloned() else { return };
+    let Some(eco) = models.get_mut("deepseek-v4.1-flash-eco") else { return };
+    let name = match eco.get("name").and_then(Value::as_str) {
+        Some(name) if !name.trim().is_empty() => name.to_string(),
+        _ => "DeepSeek V4.1 Flash Eco".to_string(),
+    };
+    *eco = base;
+    eco["name"] = json!(name);
+}
+
+fn fingerprint(parts: &[&str]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    parts.hash(&mut hasher);
+    format!("{:x}", hasher.finish())
+}
+
+fn local_auth_fingerprint(source: &str, env: &std::collections::HashMap<String, String>) -> Result<String, String> {
+    let auth = super::local_auth::credentials(source, env)?;
+    // 仅哈希进入缓存指纹；账号 routing headers 或登录 token 变化都必须使 TTL 失效。
+    Ok(fingerprint(&[&auth.key, &json!(auth.headers).to_string()]))
+}
+
+/// 拉取过期（超过 TTL 或 Base URL/Key 变化）的预设 provider 模型列表并写回缓存，失败保留旧缓存。
+/// force（设置页「获取模型」）无视 TTL 立即拉取，并把失败原因返回给调用方；返回缓存是否有更新。
+pub(crate) async fn refresh(http: &reqwest::Client, nova_root: &Path, config: &Value, force: bool) -> Result<bool, String> {
+    let Some(providers) = config.get("provider").and_then(Value::as_object) else { return Ok(false) };
+    let env = super::config::process_env();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let mut cache = read_cache(nova_root);
+    let mut models_dev: Option<Value> = None;
+    let mut changed = false;
+    let mut errors = Vec::new();
+    for (id, provider) in providers {
+        let Some(preset) = preset_of(provider) else { continue };
+        let local;
+        let provider = if let Some(source) = local_source(preset.id) {
+            local = match resolve_local(provider, source, &env, nova_root) {
+                Ok(local) => local,
+                Err(error) => {
+                    if force { errors.push(format!("{id}：{error}")); }
+                    else { eprintln!("[lyra] {id}：{error}"); }
+                    continue;
+                }
+            };
+            &local
+        } else { provider };
+        let option = |key: &str| {
+            provider.pointer(&format!("/options/{key}")).and_then(Value::as_str).unwrap_or("")
+        };
+        let base_url = crate::lyra_complete::resolve_env_string(
+            Some(option("baseURL")).filter(|s| !s.is_empty()).unwrap_or(option("baseUrl")),
+            &env,
+        )
+        .unwrap_or_default();
+        let base_url = if base_url.is_empty() { preset.base_url.to_string() } else { base_url };
+        let api_key = crate::lyra_complete::resolve_env_string(option("apiKey"), &env).unwrap_or_default();
+        // 转换规则升级：旧缓存缺少模型私有参数，不能继续沿用六小时。
+        let headers = provider["options"]["headers"].to_string();
+        let local_models = if local_source(preset.id).is_some() { provider["models"].to_string() } else { String::new() };
+        let auth_print = if let Some(source) = provider["localAuth"].as_str() {
+            let (source, env) = (source.to_string(), env.clone());
+            match tokio::task::spawn_blocking(move || local_auth_fingerprint(&source, &env)).await
+                .unwrap_or_else(|_| Err("读取本地登录失败".into())) {
+                Ok(print) => print,
+                Err(error) => {
+                    if force { errors.push(format!("{id}：{error}")); }
+                    else { eprintln!("[lyra] {id}：{error}"); }
+                    continue; // 登录失效仍保留旧目录，但不能以 TTL 新鲜为由跳过认证检查。
+                }
+            }
+        } else { String::new() };
+        let mut team_provider_info: Option<Option<Value>> = None;
+        let team_provider_sig = if preset.id == "server-support" {
+            let server = provider["relayServer"].as_str().unwrap_or("");
+            match get_json_opt_404(http, &format!("{server}/v2/provider"), &api_key).await {
+                Ok(info) => {
+                    let sig = info.as_ref().map(Value::to_string).unwrap_or_default();
+                    team_provider_info = Some(info);
+                    sig
+                }
+                Err(error) => {
+                    if force { errors.push(format!("{id}：{error}")); }
+                    else { eprintln!("[lyra] {id}：{error}"); }
+                    continue;
+                }
+            }
+        } else { String::new() };
+        let print = fingerprint(&[if preset.id == "server-support" { "14" } else { "13" }, preset.id, &base_url, &api_key, &headers, &local_models,
+            provider["api"].as_str().unwrap_or(""), provider["localAuth"].as_str().unwrap_or(""), &auth_print, &team_provider_sig]);
+        if !force && cache_fresh(&cache[id.as_str()], &print, now) {
+            continue;
+        }
+        let mut team_meta: Option<(String, String, String)> = None;
+        let result = if preset.id == "devin" {
+            super::devin_provider::models(&provider["options"], force).await
+        } else if preset.id == "codebuddy" {
+            super::codebuddy_provider::models(&provider["options"], force).await
+        } else if preset.id == "server-support" {
+            match fetch_team_models(
+                http,
+                preset,
+                provider["relayServer"].as_str().unwrap_or(""),
+                &api_key,
+                team_provider_info.flatten(),
+                &mut models_dev,
+            ).await {
+                Ok(team) => {
+                    team_meta = Some((team.relay_path, team.relay_preset, team.relay_api));
+                    Ok(team.models)
+                }
+                Err(error) => Err(error),
+            }
+        } else if local_source(preset.id).is_some() {
+            fetch_local_models(http, provider.clone(), &mut models_dev, &env).await
+        } else {
+            fetch_models(http, preset, &base_url, &api_key, &mut models_dev).await
+        };
+        match result {
+            Ok(models) => {
+                let no_catalog = models_dev.is_none();
+                let mut models = models;
+                // 目录没拉到时，降级结果不能抹掉之前缓存里的能力（思考强度等）；按同名模型沿用，短 TTL 后重试。
+                if no_catalog && cache[id.as_str()]["noCatalog"] != true {
+                    for (name, model) in models.iter_mut() {
+                        if let Some(old) = cache[id.as_str()]["models"].get(name) {
+                            for field in ["reasoning", "options", "variants"] {
+                                if model.get(field).is_none() && old.get(field).is_some() { model[field] = old[field].clone(); }
+                            }
+                        }
+                    }
+                }
+                let mut entry = json!({ "fingerprint": print, "fetchedAt": now, "models": models, "noCatalog": no_catalog });
+                if let Some((relay_path, relay_preset, relay_api)) = team_meta {
+                    entry["relayPath"] = json!(relay_path);
+                    if !relay_preset.is_empty() {
+                        entry["relayPreset"] = json!(relay_preset);
+                    }
+                    if !relay_api.is_empty() {
+                        entry["relayApi"] = json!(relay_api);
+                    }
+                }
+                cache[id.as_str()] = entry;
+                changed = true;
+            }
+            Err(error) if force => errors.push(format!("{id}：{error}")),
+            Err(error) => eprintln!("[lyra] 拉取 {id} 模型列表失败：{error}"),
+        }
+    }
+    if changed {
+        let path = cache_path(nova_root);
+        let tmp = path.with_extension("json.tmp");
+        let written = std::fs::create_dir_all(path.parent().unwrap())
+            .and_then(|_| std::fs::write(&tmp, cache.to_string()))
+            .and_then(|_| std::fs::rename(&tmp, &path));
+        written.map_err(|error| format!("写入模型缓存失败：{error}"))?;
+    }
+    if errors.is_empty() { Ok(changed) } else { Err(errors.join("；")) }
+}
+
+const NO_CATALOG_CACHE_TTL_SECS: u64 = 5 * 60;
+
+fn cache_fresh(entry: &Value, print: &str, now: u64) -> bool {
+    let ttl = if entry["noCatalog"] == true { NO_CATALOG_CACHE_TTL_SECS } else { CACHE_TTL_SECS };
+    entry["fingerprint"] == print && now.saturating_sub(entry["fetchedAt"].as_u64().unwrap_or(0)) < ttl
+}
+
+/// 缓存中某 provider 的模型（设置页「获取模型」后展示）。
+pub(crate) fn cached_models(nova_root: &Path, id: &str) -> Value {
+    read_cache(nova_root).get(id).map(|entry| entry["models"].clone()).unwrap_or_else(|| json!({}))
+}
+
+async fn get_json(http: &reqwest::Client, url: &str, api_key: &str) -> Result<Value, String> {
+    let mut request = http.get(url).timeout(Duration::from_secs(30));
+    if !api_key.is_empty() {
+        request = request.bearer_auth(api_key);
+    }
+    let response = request.send().await.map_err(|e| format!("{url}：{e}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("{url} 返回 {status}"));
+    }
+    response.json().await.map_err(|e| format!("{url}：{e}"))
+}
+
+async fn get_json_opt_404(http: &reqwest::Client, url: &str, api_key: &str) -> Result<Option<Value>, String> {
+    let mut request = http.get(url).timeout(Duration::from_secs(30));
+    if !api_key.is_empty() {
+        request = request.bearer_auth(api_key);
+    }
+    let response = request.send().await.map_err(|e| format!("{url}：{e}"))?;
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(format!("{url} 返回 {status}"));
+    }
+    response.json().await.map(Some).map_err(|e| format!("{url}：{e}"))
+}
+
+struct TeamModels {
+    models: Map<String, Value>,
+    relay_path: String,
+    relay_preset: String,
+    relay_api: String,
+}
+
+fn normalize_relay_path(raw: &str, default_path: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        default_path.to_string()
+    } else if trimmed.starts_with('/') {
+        trimmed.trim_end_matches('/').to_string()
+    } else {
+        format!("/{}", trimmed.trim_end_matches('/'))
+    }
+}
+
+fn split_model_variant_spec(spec: &str) -> (&str, Option<&str>) {
+    match spec.trim().rsplit_once("/variant/") {
+        Some((base, variant)) if !base.trim().is_empty() && !variant.trim().is_empty() => (base.trim(), Some(variant.trim())),
+        _ => (spec.trim(), None),
+    }
+}
+
+fn find_relay_model_key<'a>(
+    models: &'a Map<String, Value>,
+    base_spec: &str,
+    single_prefix: Option<&str>,
+) -> Option<&'a String> {
+    if let Some((key, _)) = models.iter().find(|(id, _)| id.eq_ignore_ascii_case(base_spec)) {
+        return Some(key);
+    }
+    if let Some(prefix) = single_prefix.map(str::trim).filter(|p| !p.is_empty()) {
+        if let Some((head, tail)) = base_spec.split_once('/') {
+            if head.eq_ignore_ascii_case(prefix) && !tail.is_empty() {
+                if let Some((key, _)) = models.iter().find(|(id, _)| id.eq_ignore_ascii_case(tail)) {
+                    return Some(key);
+                }
+            }
+        }
+    }
+    models.iter().find_map(|(key, model)| {
+        model["relayModel"]
+            .as_str()
+            .is_some_and(|raw| raw.eq_ignore_ascii_case(base_spec))
+            .then_some(key)
+    })
+}
+
+fn validate_model_variant(model_id: &str, model: &Value, variant: &str) -> bool {
+    if model.get("variants").and_then(|v| v.get(variant)).is_some() {
+        return true;
+    }
+    let effective_id = model["relayModel"].as_str().unwrap_or(model_id);
+    super::config::is_deepseek_flash(effective_id) && super::config::boosted_effort(variant).is_some()
+}
+
+fn apply_server_specified_model(
+    models: &mut Map<String, Value>,
+    spec: &str,
+    single_prefix: Option<&str>,
+    flag_key: &str,
+    variant_key: &str,
+) -> Result<(), String> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Ok(());
+    }
+    let (base, variant) = split_model_variant_spec(spec);
+    let key = find_relay_model_key(models, base, single_prefix)
+        .cloned()
+        .ok_or_else(|| format!("服务端指定的模型不存在：{spec}"))?;
+    let model = models.get_mut(&key).unwrap();
+    if let Some(variant) = variant {
+        if !validate_model_variant(&key, model, variant) {
+            return Err(format!("服务端指定的模型档位不支持：{spec}"));
+        }
+        model[variant_key] = json!(variant);
+    }
+    model[flag_key] = json!(true);
+    Ok(())
+}
+
+fn apply_team_scene_routes(models: &mut Map<String, Value>, info: &Value, prefix: Option<&str>) -> Result<(), String> {
+    // Pick discoverable metadata even if the primary disappeared from its upstream catalog.
+    if let Some(chain) = info["modelCandidates"].as_array() {
+        let variant = chain.first().and_then(Value::as_str).and_then(|s| split_model_variant_spec(s).1);
+        let id = chain.iter().filter_map(Value::as_str).find_map(|spec| {
+            let id = find_relay_model_key(models, split_model_variant_spec(spec).0, prefix)?;
+            variant.is_none_or(|v| validate_model_variant(id, &models[id], v)).then(|| id.clone())
+        }).ok_or("服务端 model 没有可用的候选模型")?;
+        let model = models.get_mut(&id).unwrap();
+        // Older relays advertise candidates but mount only the individual provider paths.
+        if let Some(path) = info["modelRoute"].as_str().filter(|p| p.starts_with('/') && !p.starts_with("//")) {
+            model["relayPath"] = json!(path);
+        }
+        model["serverModel"] = json!(true);
+        if let Some(v) = variant { model["serverModelVariant"] = json!(v); }
+    } else if let Some(spec) = info["model"].as_str() {
+        apply_server_specified_model(models, spec, prefix, "serverModel", "serverModelVariant")?;
+    }
+    Ok(())
+}
+
+/// 团队中转仅做透传转发，不下发模型能力配置：
+/// 先请求服务端 /v2/provider 获取中转路径、对应的 Nova preset（支持单/多 provider）以及服务端明确指定的模型，
+/// 再复用对应 preset 的自适应模型列表与能力解析；仅当旧服务端返回 404 无此接口时回退 /cc。
+async fn fetch_team_models(
+    http: &reqwest::Client,
+    preset: &Preset,
+    server: &str,
+    api_key: &str,
+    info: Option<Value>,
+    models_dev: &mut Option<Value>,
+) -> Result<TeamModels, String> {
+    if let Some(info) = info {
+        let mut out = Map::new();
+        let mut relay_path = normalize_relay_path(info["path"].as_str().unwrap_or(""), "/relay");
+        let mut relay_preset = info["preset"].as_str().map(str::trim).unwrap_or("").to_string();
+        let mut relay_api = info["api"].as_str().map(str::trim).unwrap_or("").to_string();
+        let single_prefix = info["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!relay_preset.is_empty()).then_some(relay_preset.as_str()))
+            .map(str::to_string);
+
+        let provider_entries = info["providers"].as_array().filter(|list| !list.is_empty());
+        if let Some(entries) = provider_entries {
+            let multi = entries.len() > 1;
+            let mut last_error = None;
+            for (idx, entry) in entries.iter().enumerate() {
+                let entry_id = entry["id"].as_str().map(str::trim).unwrap_or("");
+                let entry_path = normalize_relay_path(entry["path"].as_str().unwrap_or(""), "/relay");
+                let entry_preset = entry["preset"].as_str().map(str::trim).unwrap_or("");
+                let entry_api = entry["api"].as_str().map(str::trim).unwrap_or("");
+                if idx == 0 && !multi {
+                    relay_path = entry_path.clone();
+                    relay_preset = entry_preset.to_string();
+                    relay_api = entry_api.to_string();
+                }
+                let target_preset = PRESETS.iter().find(|p| p.id == entry_preset).unwrap_or(preset);
+                match fetch_models(http, target_preset, &format!("{server}{entry_path}"), api_key, models_dev).await {
+                    Ok(mut models) => {
+                        if target_preset.id == "opendesign" {
+                            align_opendesign_eco(&mut models);
+                        }
+                        for (id, mut model) in models {
+                            let full_id = if multi && !entry_id.is_empty() {
+                                model["relayModel"] = json!(id);
+                                format!("{entry_id}/{id}")
+                            } else {
+                                id
+                            };
+                            model["relayPath"] = json!(entry_path);
+                            if !entry_preset.is_empty() {
+                                model["relayPreset"] = json!(entry_preset);
+                            }
+                            if !entry_api.is_empty() && model.get("api").is_none() {
+                                model["api"] = json!(entry_api);
+                            }
+                            out.entry(full_id).or_insert(model);
+                        }
+                    }
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            if multi {
+                // 多 provider 时顶层不写单条 preset/api，避免 expand() 中首条污染其它 provider 默认协议。
+                relay_preset.clear();
+                relay_api.clear();
+            }
+            if out.is_empty() {
+                return Err(last_error.unwrap_or_else(|| "服务端未返回可用模型".into()));
+            }
+            if let Some(error) = last_error {
+                eprintln!("[lyra] 部分中转 provider 模型拉取失败：{error}");
+            }
+        } else {
+            let target_preset = PRESETS.iter().find(|p| p.id == relay_preset).unwrap_or(preset);
+            out = fetch_models(http, target_preset, &format!("{server}{relay_path}"), api_key, models_dev).await?;
+            if target_preset.id == "opendesign" {
+                align_opendesign_eco(&mut out);
+            }
+        }
+
+        let prefix_ref = if provider_entries.is_some_and(|e| e.len() > 1) {
+            None
+        } else {
+            single_prefix.as_deref()
+        };
+        apply_team_scene_routes(&mut out, &info, prefix_ref)?;
+
+        return Ok(TeamModels {
+            models: out,
+            relay_path,
+            relay_preset,
+            relay_api,
+        });
+    }
+    let models = fetch_models(http, preset, &format!("{server}/cc"), api_key, models_dev).await?;
+    Ok(TeamModels {
+        models,
+        relay_path: "/cc".into(),
+        relay_preset: "commandcode".into(),
+        relay_api: String::new(),
+    })
+}
+
+fn resolve_server_scene_option(provider_id: &str, model_id: &str, model: &Value, explicit_variant: Option<&str>) -> String {
+    let prefix = format!("{provider_id}/{model_id}");
+    if let Some(v) = explicit_variant.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("{prefix}/variant/{v}");
+    }
+    let Some(variants) = model.get("variants").and_then(Value::as_object).filter(|m| !m.is_empty()) else {
+        return prefix;
+    };
+    if let Some(default_effort) = model.pointer("/options/reasoningEffort").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if variants.contains_key(default_effort) {
+            return format!("{prefix}/variant/{default_effort}");
+        }
+    }
+    for preferred in ["medium", "high", "niu-m"] {
+        if variants.contains_key(preferred) {
+            return format!("{prefix}/variant/{preferred}");
+        }
+    }
+    if let Some(first) = variants.keys().find(|k| k.as_str() != "none").or_else(|| variants.keys().next()) {
+        return format!("{prefix}/variant/{first}");
+    }
+    prefix
+}
+
+/// 若服务端 /v2/provider 明确指定了简易模式模型（serverModel / serverCoding / serverComputer），
+/// 返回解析后的三场景模型值供客户端简易模式自动同步。
+pub(crate) fn server_scene_models(config: &Value) -> Option<Value> {
+    let providers = config.get("provider")?.as_object()?;
+    let (provider_id, provider) = providers
+        .iter()
+        .find(|(_, value)| value.get("preset").and_then(Value::as_str) == Some("server-support"))?;
+    let models = provider.get("models")?.as_object()?;
+
+    let (id, model) = models.iter().find(|(_, m)| m["serverModel"] == true)?;
+    let selected = resolve_server_scene_option(provider_id, id, model, model["serverModelVariant"].as_str());
+    Some(json!({"lightweight": selected, "coding": selected, "computer": selected}))
+}
+
+async fn fetch_models(
+    http: &reqwest::Client,
+    preset: &Preset,
+    base_url: &str,
+    api_key: &str,
+    models_dev: &mut Option<Value>,
+) -> Result<Map<String, Value>, String> {
+    if base_url.is_empty() {
+        return Err("缺少 Base URL".into());
+    }
+    let list = get_json(http, &format!("{}/models", base_url.trim_end_matches('/')), api_key).await;
+    if models_dev.is_none() {
+        match get_json(http, "https://models.dev/api.json", "").await {
+            Ok(meta) => *models_dev = Some(meta),
+            Err(error) if preset.models_dev && list.is_err() => return Err(error),
+            // 兼容端点以自己的 /models 为准，补充能力信息失败不能使列表不可用。
+            Err(error) => eprintln!("[lyra] 模型能力信息暂不可用：{error}"),
+        }
+    }
+    if !preset.models_dev {
+        let catalog_id = if preset.id == "server-support" { "commandcode" } else { preset.id };
+        return Ok(convert(&list?, None, models_dev.as_ref(), catalog_id));
+    }
+    let meta = models_dev.as_ref().and_then(|all| all.get(preset.id)).cloned().unwrap_or_default();
+    // Coding Plan、Anthropic 协议端点等常不提供 /models，此时整份用 models.dev 的列表。
+    let list = list.unwrap_or_else(|error| {
+        eprintln!("[lyra] {}：{error}，改用 models.dev 模型列表", preset.id);
+        Value::Null
+    });
+    Ok(convert(&list, Some(&meta), models_dev.as_ref(), preset.id))
+}
+
+/// 中转站模型名可能带厂商前缀；按完整 ID / canonical ID 匹配，优先原厂能力。
+fn catalog_model<'a>(catalog: Option<&'a Value>, id: &str) -> Option<&'a Value> {
+    // ponytail: 每次刷新按模型扫描目录；若目录规模使刷新变慢，再建立 ID 索引。
+    let catalog = catalog?.as_object()?;
+    catalog.iter()
+        .flat_map(|(provider, info)| info["models"].as_object().into_iter().flatten()
+            .map(move |(key, model)| (provider, key, model)))
+        .filter_map(|(provider, key, model)| {
+            let qualified = format!("{provider}/{key}");
+            let canonical = model["canonical_model_id"].as_str().unwrap_or("");
+            if id.eq_ignore_ascii_case(&qualified) {
+                Some((0, model))
+            } else if id.eq_ignore_ascii_case(key) || id.eq_ignore_ascii_case(canonical) {
+                let native = canonical.split_once('/').is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(provider));
+                // 旧的原厂条目可能没有 canonical 字段；中转条目的 canonical 仍可指回它。
+                let origin = canonical.split_once('/')
+                    .and_then(|(owner, key)| catalog.get(owner)?.get("models")?.get(key));
+                Some((if native || origin.is_some() { 1 } else { 2 }, origin.unwrap_or(model)))
+            } else {
+                None
+            }
+        })
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, model)| model)
+}
+
+/// 计费/速度/上下文变体对应的原模型 ID。
+fn variant_base(id: &str) -> Option<&str> {
+    ["[1m]", "-1m", "-fast", "-paid", ":free"].iter().find_map(|s| id.strip_suffix(s))
+}
+
+// 目录里只借用基础模型的推理能力；同列表里的原模型由 convert 末尾整体补齐。
+fn reasoning_catalog_model<'a>(catalog: Option<&'a Value>, id: &str) -> Option<&'a Value> {
+    catalog_model(catalog, id).or_else(|| catalog_model(catalog, variant_base(id)?))
+}
+
+/// models.dev 的 npm 包名 → Lyra 协议；Google 原生协议不支持，返回 None。
+fn npm_api(npm: &str) -> Option<&'static str> {
+    match npm {
+        "@ai-sdk/anthropic" => Some("anthropic-messages"),
+        "@ai-sdk/openai" => Some("openai-responses"),
+        npm if npm.contains("google") => None,
+        _ => Some(DEFAULT_API),
+    }
+}
+
+/// /models 列表 + 可选 models.dev provider 条目 → Lyra models 配置。
+/// 有 models.dev 时只保留它认识的模型（滤掉嵌入、绘图等非对话模型），/models 不可用则整份采用。
+fn convert(list: &Value, meta: Option<&Value>, catalog: Option<&Value>, preset_id: &str) -> Map<String, Value> {
+    // 兼容端点也优先使用自身的目录条目；其他渠道的输出上限不代表当前端点。
+    let meta = meta.or_else(|| catalog.and_then(|all| all.get(preset_id)));
+    let known = meta.and_then(|m| m["models"].as_object());
+    let provider_npm = meta.and_then(|m| m["npm"].as_str()).unwrap_or("");
+    let null = Value::Null;
+    let mut entries: Vec<(&str, &Value)> = list["data"].as_array().into_iter().flatten()
+        .filter_map(|entry| entry["id"].as_str().filter(|id| !id.is_empty()).map(|id| (id, entry)))
+        .collect();
+    // 成功返回的列表（包括空列表）是可用性依据；目录只能补能力，不能补回无权限模型。
+    if !list["data"].is_array() {
+        if let Some(known) = known {
+            entries = known.iter().filter(|(_, info)| info["status"] != "deprecated").map(|(id, _)| (id.as_str(), &null)).collect();
+        }
+    }
+    let mut out = Map::new();
+    for (id, entry) in entries {
+        // ponytail: jev-* 是 /systemone 决策模型而非对话模型，按前缀排除；上游加新的非对话模型时再扩充。
+        if id.starts_with("jev-") {
+            continue;
+        }
+        let provider_info = known.and_then(|m| m.get(id));
+        let info = provider_info.or_else(|| catalog_model(catalog, id));
+        // Lyra 是 agent，不支持工具调用的模型（深度研究、数学等）选了也用不了。
+        let tool_call = entry["supported_parameters"].as_array().map(|p| p.iter().any(|v| v == "tools"))
+            .or_else(|| info.and_then(|i| i["tool_call"].as_bool())).unwrap_or(true);
+        if !tool_call {
+            continue;
+        }
+        // Command Code 在 supported_endpoints 声明协议，两者都支持时优先 chat/completions。
+        let api = match entry["supported_endpoints"].as_array() {
+            Some(endpoints) => {
+                let has = |path: &str| endpoints.iter().any(|e| e.as_str() == Some(path));
+                let responses_tools_only = matches!(id.rsplit('/').next(), Some("gpt-6-astra" | "gpt-6.1-sol"));
+                if has("/responses") && responses_tools_only {
+                    Some("openai-responses")
+                } else if has("/chat/completions") && !responses_tools_only {
+                    Some(DEFAULT_API)
+                } else if has("/responses") {
+                    Some("openai-responses")
+                } else if has("/messages") {
+                    Some("anthropic-messages")
+                } else {
+                    None
+                }
+            }
+            // 跨 provider 只补能力，不继承原厂协议（如兼容端点上的 Claude / Gemini）。
+            None => npm_api(provider_info.and_then(|i| i.pointer("/provider/npm")).and_then(Value::as_str).unwrap_or(provider_npm)),
+        };
+        let Some(api) = api else { continue };
+        let mut model = json!({});
+        if api != DEFAULT_API {
+            model["api"] = json!(api);
+        }
+        if let Some(name) = entry["name"].as_str().or_else(|| info.and_then(|i| i["name"].as_str())) {
+            model["name"] = json!(name);
+        }
+        let metadata = if preset_id == "opendesign" { &entry["metadata"] } else { &null };
+        let context = entry["context_length"].as_u64()
+            .or_else(|| metadata["context_limit"].as_u64().filter(|n| *n > 0))
+            .or_else(|| info.and_then(|i| i.pointer("/limit/context")).and_then(Value::as_u64));
+        let output = entry.pointer("/top_provider/max_completion_tokens").and_then(Value::as_u64)
+            .or_else(|| metadata["output_budget"].as_u64().filter(|n| *n > 0))
+            .or_else(|| info.and_then(|i| i.pointer("/limit/output")).and_then(Value::as_u64));
+        let mut limit = json!({});
+        if let Some(context) = context.filter(|n| *n > 0) {
+            limit["context"] = json!(context);
+        }
+        if let Some(output) = output.filter(|n| *n > 0) {
+            limit["output"] = json!(output);
+        }
+        if limit.as_object().is_some_and(|l| !l.is_empty()) {
+            model["limit"] = limit;
+        }
+        let image = entry.pointer("/architecture/input_modalities")
+            .or_else(|| info.and_then(|i| i.pointer("/modalities/input"))).and_then(Value::as_array)
+            .is_some_and(|input| input.iter().any(|v| v.as_str() == Some("image")));
+        if image {
+            model["modalities"] = json!({ "input": ["text", "image"] });
+        }
+        let reasoning_info = info.or_else(|| reasoning_catalog_model(catalog, id));
+        if let Some(info) = reasoning_info {
+            // DeepSeek、GLM、Kimi 等要求多轮里回传 reasoning_content，否则报错或丢思维链。
+            if info.pointer("/interleaved/field") == Some(&json!("reasoning_content")) {
+                model["options"] = json!({ "requiresReasoningContentOnAssistantMessages": true });
+            }
+        }
+        // /models 显式声明优先，缺失时才补目录信息；兼容 provider 也走同一条路径。
+        let reasoning_options = entry["reasoning_options"].as_array()
+            .or_else(|| reasoning_info.and_then(|i| i["reasoning_options"].as_array()));
+        let efforts = reasoning_options.into_iter().flatten()
+            .find(|o| o["type"] == "effort")
+            .and_then(|o| o["values"].as_array());
+        // OpenRouter 的 /models 使用 reasoning 对象，而非 models.dev 的 reasoning_options。
+        let router_reasoning = entry["reasoning"].as_object().filter(|_| preset_id == "openrouter");
+        let router_efforts = json!(["max", "xhigh", "high", "medium", "low", "minimal", "none"]);
+        let efforts = if let Some(reasoning) = router_reasoning {
+            reasoning.get("supported_efforts").and_then(|v| if v.is_null() { router_efforts.as_array() } else { v.as_array() })
+        } else { efforts };
+        let mut variants: Map<String, Value> = efforts.into_iter().flatten()
+            .filter_map(Value::as_str).filter(|e| !e.trim().is_empty())
+            .filter(|e| *e != "none" || router_reasoning.is_none_or(|r| r.get("mandatory") != Some(&json!(true))))
+            .map(|e| (e.to_string(), json!({ "reasoningEffort": e })))
+            .collect();
+        let reasoning = entry["reasoning"].as_bool()
+            .or(router_reasoning.map(|_| true))
+            .or(entry["reasoning_options"].as_array().filter(|o| !o.is_empty()).map(|_| true))
+            .or_else(|| reasoning_info.and_then(|i| i["reasoning"].as_bool()))
+            .unwrap_or(!variants.is_empty());
+        if reasoning {
+            model["reasoning"] = json!(true);
+            configure_reasoning(&mut model, id, api, preset_id, reasoning_options);
+            if let Some(reasoning) = router_reasoning {
+                model["options"]["supportsThinkingToggle"] = json!(reasoning.get("mandatory") != Some(&json!(true)));
+                model["options"]["supportsReasoningEffort"] = json!(efforts.is_some());
+                if let Some(default) = reasoning.get("default_effort").and_then(Value::as_str).filter(|e| variants.contains_key(*e)) {
+                    model["options"]["reasoningEffort"] = json!(default);
+                }
+            }
+            if model.pointer("/options/supportsThinkingToggle") == Some(&json!(false)) { variants.remove("none"); }
+            if model.pointer("/options/supportsReasoningEffort") == Some(&json!(false)) { variants.clear(); }
+            if !variants.is_empty() {
+                model["variants"] = Value::Object(variants);
+            }
+        }
+        out.insert(id.to_string(), model);
+    }
+    // 变体（如 deepseek-v4-flash-fast）常缺模态、输出上限等元数据，缺什么沿用原模型；1M 变体的上下文按变体本身（缺省 1M）。
+    let ids: Vec<String> = out.keys().cloned().collect();
+    for id in ids {
+        let model = out.get_mut(&id).unwrap();
+        if (id.ends_with("[1m]") || id.ends_with("-1m")) && model.pointer("/limit/context").is_none() {
+            if !model["limit"].is_object() { model["limit"] = json!({}); }
+            model["limit"]["context"] = json!(1_000_000);
+        }
+        let Some(base) = variant_base(&id).and_then(|b| out.get(b)).cloned() else { continue };
+        let model = out.get_mut(&id).unwrap();
+        for field in ["modalities", "reasoning", "options", "variants"] {
+            if model.get(field).is_none() {
+                if let Some(value) = base.get(field) { model[field] = value.clone(); }
+            }
+        }
+        for key in ["context", "output"] {
+            if model.pointer(&format!("/limit/{key}")).is_none() {
+                if let Some(value) = base.pointer(&format!("/limit/{key}")) {
+                    if !model["limit"].is_object() { model["limit"] = json!({}); }
+                    model["limit"][key] = value.clone();
+                }
+            }
+        }
+    }
+    out
+}
+
+// 厂商参数取决于接入端点，不能把原厂私有字段复制到未知兼容网关。
+// 官方文档及未覆盖的端点见 docs/lyra-provider-models.md。
+fn configure_reasoning(model: &mut Value, id: &str, api: &str, preset_id: &str, capabilities: Option<&Vec<Value>>) {
+    let id = id.to_ascii_lowercase();
+    let id = id.strip_suffix("[1m]").or_else(|| id.strip_suffix("-1m")).unwrap_or(&id);
+    let format = if api == "anthropic-messages" && id.contains("claude")
+        && capabilities.is_some_and(|c| c.iter().any(|c| c["type"] == "effort")
+            && (!c.iter().any(|c| c["type"] == "budget_tokens")
+                || id.ends_with("opus-4-6") || id.ends_with("sonnet-4-6")
+                || id.ends_with("opus-4.6") || id.ends_with("sonnet-4.6"))) {
+        Some("anthropic")
+    } else { match preset_id {
+        "deepseek" => Some("deepseek"),
+        "zai" | "zai-coding-plan" | "zhipuai" | "zhipuai-coding-plan" => Some("zai"),
+        "moonshotai" | "moonshotai-cn" | "kimi-code-plan-cn" => Some(if id.starts_with("kimi-k2") { "moonshot" } else { "kimi" }),
+        "alibaba" | "alibaba-cn" | "alibaba-coding-plan-cn" if id.starts_with("qwen") || id.starts_with("qwq") => Some("qwen"),
+        "siliconflow-cn" if matches!(id.rsplit('/').next().unwrap_or(""),
+            "qwen3-8b" | "qwen3-14b" | "qwen3-32b" | "qwen3-30b-a3b" | "qwen3-235b-a22b"
+            | "hunyuan-a13b-instruct" | "glm-5v-turbo" | "glm-4.6v" | "glm-4.5v"
+            | "deepseek-v3.1" | "deepseek-v3.1-terminus" | "deepseek-v3.2-exp" | "deepseek-v3.2") => Some("qwen"),
+        "minimax-cn" => Some("minimax"),
+        "volcengine" | "volcengine-coding-plan" => Some("volcengine"),
+        "openrouter" => Some("openrouter"),
+        _ => None,
+    } };
+    let mut options = model["options"].as_object().cloned().unwrap_or_default();
+    if let Some(format) = format {
+        options.insert("thinkingFormat".into(), json!(format));
+        if !matches!(format, "openrouter" | "volcengine") { options.insert("maxTokensField".into(), json!("max_tokens")); }
+    }
+    if let Some(capabilities) = capabilities {
+        let effort = capabilities.iter().any(|c| c["type"] == "effort");
+        let toggle = capabilities.iter().any(|c| c["type"] == "toggle"
+            || (api == "anthropic-messages" && c["type"] == "budget_tokens")
+            || c["values"].as_array().is_some_and(|v| v.iter().any(|v| v == "none")));
+        options.insert("supportsReasoningEffort".into(), json!(effort));
+        options.insert("supportsThinkingToggle".into(), json!(toggle));
+        if format == Some("anthropic") {
+            let default = if id.ends_with("opus-5-5") || id.ends_with("opus-5.5")
+                || id.ends_with("haiku-5-5") || id.ends_with("haiku-5.5") { "medium" } else { "high" };
+            if capabilities.iter().any(|c| c["type"] == "effort" && c["values"].as_array().is_some_and(|v| v.iter().any(|v| v == default))) {
+                options.insert("reasoningEffort".into(), json!(default));
+            }
+        }
+    }
+    if matches!(format, Some("deepseek" | "zai" | "moonshot" | "kimi" | "volcengine")) {
+        options.insert("requiresReasoningContentOnAssistantMessages".into(), json!(true));
+    }
+    if format == Some("zai") && id.starts_with("glm-5.3") {
+        options.insert("supportsThinkingToggle".into(), json!(false));
+    }
+    if preset_id == "siliconflow-cn" && id.rsplit('/').next() == Some("deepseek-v3.1") {
+        // SiliconFlow 此版本的工具调用仅支持非思考模式。
+        options.insert("enable_thinking".into(), json!(false));
+        options.insert("supportsThinkingToggle".into(), json!(false));
+        options.insert("supportsReasoningEffort".into(), json!(false));
+    }
+    // K2.x 不接受 reasoning_effort；K3 不接受 K2.x 的 thinking 参数。
+    if matches!(format, Some("moonshot")) {
+        options.insert("supportsReasoningEffort".into(), json!(false));
+        options.insert("supportsThinkingToggle".into(), json!(matches!(id, "kimi-k2.5" | "kimi-k2.6")));
+    }
+    if format == Some("kimi") { options.insert("supportsThinkingToggle".into(), json!(false)); }
+    if matches!(format, Some("moonshot" | "kimi")) {
+        // 固定采样值随思考模式变化，交给服务端默认；模型级 null 屏蔽 provider 的全局值。
+        options.insert("temperature".into(), Value::Null);
+        options.insert("top_p".into(), Value::Null);
+        options.insert("topP".into(), Value::Null);
+    }
+    if format == Some("minimax") {
+        options.insert("supportsThinkingToggle".into(), json!(id == "minimax-m3"));
+        options.insert("supportsReasoningEffort".into(), json!(id == "minimax-m3.1-flash-preview"));
+    }
+    if !options.is_empty() { model["options"] = json!(options); }
+}
+
+/// load_config 缓存键的一部分：config.jsonc 与模型缓存任一变化都要重新解析。
+pub(crate) fn cache_mtime(nova_root: &Path) -> Option<SystemTime> {
+    std::fs::metadata(cache_path(nova_root)).ok().and_then(|m| m.modified().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn subscription_env(source: &str, root: &Path) -> std::collections::HashMap<String, String> {
+        let variable = if source == "codex" {
+            use base64::Engine as _;
+            let expires = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 3600;
+            let token = format!("e30.{}.subscription-secret", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json!({"exp":expires}).to_string()));
+            std::fs::write(root.join("auth.json"), json!({"tokens": {
+                "access_token": token, "account_id": "private-account"
+            }}).to_string()).unwrap();
+            "CODEX_HOME"
+        } else {
+            std::fs::write(root.join("settings.json"), json!({"env": {
+                "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-subscription-secret"
+            }}).to_string()).unwrap();
+            "CLAUDE_CONFIG_DIR"
+        };
+        std::collections::HashMap::from([(variable.into(), root.to_string_lossy().into_owned())])
+    }
+
+    #[test]
+    fn subscription_merge_pins_transport_and_drops_stale_auth_for_direct_apis() {
+        for source in ["codex", "claude-code"] {
+            let dir = tempfile::tempdir().unwrap();
+            let cli = dir.path().join("cli");
+            std::fs::create_dir(&cli).unwrap();
+            let env = subscription_env(source, &cli);
+            let mut raw = json!({"preset":format!("local-{source}"),"localAuth":"untrusted","api":"openai-completions",
+                "options":{"baseURL":"https://untrusted.invalid","baseUrl":"https://alias.invalid", "apiKey":"stale-key",
+                    "headers":{"Authorization":"Bearer stale-key","Host":"untrusted.invalid"},"temperature":0.5},
+                "models":{"sonnet":{"localModel":"untrusted-model","options":{"reasoningEffort":"high"}}}});
+            {
+                let local = resolve_local(&raw, source, &env, dir.path()).unwrap();
+                assert_eq!(local["localAuth"], source);
+                assert_eq!(local["api"], if source == "codex" { "openai-responses" } else { "anthropic-messages" });
+                assert_eq!(local["options"]["baseURL"], super::super::local_auth::endpoint(source).unwrap());
+                assert!(local["options"]["baseUrl"].is_null());
+                assert_eq!(local["options"]["apiKey"], "");
+                assert_eq!(local["options"]["headers"], json!({}));
+                assert_eq!(local["options"]["temperature"], 0.5);
+                assert!(local["options"]["proxy"].is_null(), "Lyra 跟随系统代理，不再固化代理");
+                assert!(local["models"]["sonnet"]["localModel"].is_null());
+                assert!(!local.to_string().contains("subscription-secret"));
+            }
+            if source == "codex" {
+                std::fs::write(cli.join("config.toml"), "[model_providers.openai]\nbase_url='http://127.0.0.1:1234/v1'\n").unwrap();
+            } else {
+                std::fs::write(cli.join("settings.json"), r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:1234","ANTHROPIC_API_KEY":"direct-key"}}"#).unwrap();
+            }
+            raw["localAuth"] = json!(source);
+            let direct = resolve_local(&raw, source, &env, dir.path()).unwrap();
+            assert!(direct.get("localAuth").is_none(), "切换到直连不得保留订阅标记");
+            assert_eq!(direct["api"], "openai-completions");
+            assert_eq!(direct["options"]["baseURL"], "https://untrusted.invalid");
+            assert_eq!(direct["options"]["headers"]["Host"], "untrusted.invalid");
+            assert_ne!(direct["options"]["apiKey"], "stale-key");
+        }
+    }
+
+    // 先构造生产请求并核对官方 pin，然后仅在测试中改为 loopback；保留生产客户端的代理/redirect 策略。
+    fn mock_subscription_request(provider: &Value, env: &std::collections::HashMap<String, String>, address: std::net::SocketAddr) -> reqwest::RequestBuilder {
+        let mut untrusted = provider.clone();
+        untrusted["api"] = json!("openai-completions");
+        untrusted["options"]["baseURL"] = json!("https://untrusted.invalid");
+        untrusted["options"]["apiKey"] = json!("stale-key");
+        untrusted["options"]["headers"] = json!({"Host":"untrusted.invalid","Authorization":"Bearer stale-key"});
+        let (client, request) = local_models_request(&reqwest::Client::new(), &untrusted, env).unwrap().build_split();
+        let mut request = request.unwrap();
+        let expected = if provider["localAuth"] == "codex" { "https://chatgpt.com/backend-api/codex/models?client_version=0.134.0" }
+            else { "https://api.anthropic.com/v1/models" };
+        assert_eq!(request.url().as_str(), expected);
+        let mut url = reqwest::Url::parse(&format!("http://{address}")).unwrap();
+        url.set_path(request.url().path());
+        url.set_query(request.url().query());
+        *request.url_mut() = url;
+        reqwest::RequestBuilder::from_parts(client, request)
+    }
+
+    #[tokio::test]
+    async fn subscription_catalogs_use_bearer_headers_pagination_and_never_leak_or_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for source in ["codex", "claude-code"] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = subscription_env(source, dir.path());
+            let provider = resolve_local(&json!({}), source, &env, dir.path()).unwrap();
+            let credentials = super::super::local_auth::credentials(source, &env).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let codex = source == "codex";
+            let server = tokio::spawn(async move {
+                let pages = if codex { vec![json!({"models":[
+                    {"slug":"gpt-test","display_name":"GPT Test","context_window":272000,
+                        "supported_reasoning_levels":[{"effort":"low"},{"effort":"xhigh"}],"input_modalities":["text","image"],"visibility":"list"},
+                    {"slug":"no-thinking","supported_reasoning_levels":[],"visibility":"list"},
+                    {"slug":"hidden","visibility":"hide"}
+                ]})] } else { vec![
+                    json!({"data":[{"id":"claude-sonnet-new","display_name":"Sonnet New","created_at":"2026-01-01T00:00:00Z"}],"has_more":true,"last_id":"claude-sonnet-new"}),
+                    json!({"data":[{"id":"claude-sonnet-old","display_name":"Sonnet Old","created_at":"2025-01-01T00:00:00Z"}],"has_more":false})
+                ] };
+                for page in 0..pages.len() + 3 {
+                    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+                    let mut request = Vec::new();
+                    let mut buf = [0; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = socket.read(&mut buf).await.unwrap();
+                        assert!(n > 0);
+                        request.extend_from_slice(&buf[..n]);
+                    }
+                    let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+                    let path = if codex { "/backend-api/codex/models?client_version=0.134.0" }
+                        else if page == 1 { "/v1/models?after_id=claude-sonnet-new" } else { "/v1/models" };
+                    assert!(request.starts_with(&format!("get {path} ")), "unexpected request: {}", request.lines().next().unwrap());
+                    assert_eq!(request.matches(&format!("authorization: bearer {}\r\n", credentials.key.to_ascii_lowercase())).count(), 1);
+                    assert!(!request.contains("x-api-key:") && !request.contains("stale-key") && !request.contains("untrusted.invalid"));
+                    for (name, value) in &credentials.headers {
+                        assert!(request.contains(&format!("{}: {}\r\n", name.to_ascii_lowercase(), value.as_str().unwrap().to_ascii_lowercase())));
+                    }
+                    if !codex {
+                        assert_eq!(request.matches("anthropic-version: 2023-06-01\r\n").count(), 1);
+                        assert!(request.contains("anthropic-beta:") && request.contains("oauth-"));
+                    }
+                    let (status, extra, body) = if page < pages.len() {
+                        ("200 OK", String::new(), pages[page].to_string())
+                    } else if page == pages.len() {
+                        ("307 Temporary Redirect", format!("location: http://{address}/leak?token=subscription-secret\r\n"), String::new())
+                    } else if page == pages.len() + 1 {
+                        ("503 Unavailable", String::new(), "subscription-secret".into())
+                    } else { ("200 OK", String::new(), "subscription-secret".into()) };
+                    socket.write_all(format!("HTTP/1.1 {status}\r\n{extra}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                }
+            });
+            let list = tokio::time::timeout(Duration::from_secs(5), local_model_pages(
+                mock_subscription_request(&provider, &env, address), codex
+            )).await.unwrap().unwrap();
+            let catalog = json!({"anthropic":{"models":{"claude-sonnet-new":{
+                "reasoning":true,"reasoning_options":[{"type":"effort","values":["low","high"]}]
+            }}}});
+            let converted = convert_local(provider.clone(), "", &list, Some(&catalog)).unwrap();
+            let models = &converted["provider"]["models"];
+            if codex {
+                assert_eq!(models.as_object().unwrap().len(), 2);
+                assert_eq!(models["gpt-test"]["name"], "GPT Test");
+                assert_eq!(models["gpt-test"]["limit"]["context"], 272000);
+                assert_eq!(models["gpt-test"]["modalities"]["input"], json!(["text","image"]));
+                assert_eq!(models["gpt-test"]["variants"]["xhigh"]["reasoningEffort"], "xhigh");
+                assert_eq!(models["gpt-test"]["options"]["supportsThinkingToggle"], false);
+                assert!(models["no-thinking"]["reasoning"].is_null());
+                assert!(models["hidden"].is_null());
+            } else {
+                assert_eq!(models["claude-sonnet-new"]["name"], "Sonnet New");
+                assert!(models["claude-sonnet-old"].is_object());
+                assert_eq!(models["sonnet"]["localModel"], "claude-sonnet-new");
+                assert_eq!(models["sonnet"]["variants"]["low"]["reasoningEffort"], "low");
+            }
+            std::fs::create_dir(dir.path().join("alkaid")).unwrap();
+            std::fs::write(cache_path(dir.path()), json!({"local":{"models":models}}).to_string()).unwrap();
+            for serialized in [provider.to_string(), converted.to_string(), read_cache(dir.path()).to_string()] {
+                assert!(!serialized.contains("subscription-secret") && !serialized.contains("private-account"));
+            }
+            for expected in ["307", "503", "JSON"] {
+                let error = tokio::time::timeout(Duration::from_secs(5), local_model_pages(
+                    mock_subscription_request(&provider, &env, address), codex
+                )).await.unwrap().unwrap_err();
+                assert!(error.contains(expected), "{error}");
+                assert!(!error.contains("subscription-secret") && !error.contains("/leak"));
+            }
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn local_model_pages_enforce_cumulative_bytes_and_page_limits() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (pages, padding, expected) in [(2, 8 * 1024 * 1024, "16 MiB"), (1000, 0, "1000 页")] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/models", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                for page in 0..pages {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    let mut buf = [0; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = socket.read(&mut buf).await.unwrap();
+                        assert!(n > 0);
+                        request.extend_from_slice(&buf[..n]);
+                    }
+                    let body = format!("{}{}", json!({"data":[],"has_more":true,"last_id":page.to_string()}), " ".repeat(padding));
+                    // 超限时客户端会提前关闭，write_all 失败是预期行为。
+                    let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                }
+            });
+            let error = tokio::time::timeout(Duration::from_secs(15), local_model_pages(
+                reqwest::Client::builder().no_proxy().build().unwrap().get(url), false
+            )).await.unwrap().unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            server.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn subscription_fingerprint_tracks_login_and_account_without_persisting_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = subscription_env("codex", dir.path());
+        let path = dir.path().join("auth.json");
+        let mut auth: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let original = local_auth_fingerprint("codex", &env).unwrap();
+        let cached = json!({"fingerprint":original,"fetchedAt":1000});
+        assert!(cache_fresh(&cached, &original, 1001));
+        for (field, value) in [("account_id", "other-account".to_string()),
+            ("access_token", format!("{}-rotated", auth["tokens"]["access_token"].as_str().unwrap()))] {
+            let mut changed = auth.clone();
+            changed["tokens"][field] = json!(value);
+            std::fs::write(&path, changed.to_string()).unwrap();
+            let print = local_auth_fingerprint("codex", &env).unwrap();
+            assert!(!cache_fresh(&cached, &print, 1001));
+            assert!(!print.contains("subscription-secret") && !print.contains("account"));
+        }
+        auth["tokens"]["access_token"] = json!("expired");
+        std::fs::write(&path, auth.to_string()).unwrap();
+        assert!(local_auth_fingerprint("codex", &env).is_err());
+        let provider = resolve_local(&json!({}), "codex", &env, dir.path()).unwrap();
+        assert_eq!(provider["models"], json!({}), "无 config.model 不生成虚构模型");
+        assert!(convert_local(provider, "", &json!({"data":[]}), None).unwrap_err().contains("未返回可用模型"));
+    }
+
+    #[test]
+    fn claude_subscription_aliases_use_catalog_dates_and_preserve_effort_and_1m() {
+        let mut provider = json!({"localAuth":"claude-code","api":"anthropic-messages", "options":{"baseURL":"https://api.anthropic.com"},"models":{}});
+        for alias in ["sonnet","opus","opusplan","haiku","sonnet[1m]","opus[1m]","opusplan[1m]","haiku[1m]"] {
+            provider["models"][alias] = json!({"localModel":"stale-model", "options":{"reasoningEffort":"high"},
+                "variants":{"high":{"reasoningEffort":"high"}}});
+        }
+        let list = json!({"data":[
+            {"id":"claude-sonnet-99","created_at":"2024-01-01T00:00:00Z"},
+            {"id":"claude-sonnet-2","created_at":"2025-01-01T00:00:00Z"},
+            {"id":"claude-sonnet-100"},
+            {"id":"claude-opus-2","created_at":"2025-02-01T00:00:00Z"},
+            {"id":"claude-opus-99","created_at":"2024-02-01T00:00:00Z"},
+            {"id":"claude-haiku-2","created_at":"2025-01-01T00:00:00Z"}
+        ]});
+        let catalog = json!({"anthropic":{"models":{"claude-sonnet-2":{
+            "reasoning":true,"limit":{"context":200000,"output":64000},"modalities":{"input":["text","image"]},
+            "reasoning_options":[{"type":"effort","values":["low","high"]}]
+        }}}});
+        let converted = convert_local(provider.clone(), "sonnet[1m]", &list, Some(&catalog)).unwrap();
+        let models = converted["provider"]["models"].as_object().unwrap();
+        for alias in provider["models"].as_object().unwrap().keys() {
+            let family = claude_alias_family(alias).unwrap();
+            assert_eq!(models[alias]["localModel"], format!("claude-{family}-2{}", if alias.ends_with("[1m]") { "[1m]" } else { "" }));
+            assert_eq!(models[alias]["options"]["reasoningEffort"], "high");
+        }
+        assert_eq!(models["sonnet[1m]"]["limit"], json!({"context":1000000,"output":64000}));
+        assert_eq!(models["sonnet"]["variants"]["low"]["reasoningEffort"], "low");
+        assert_eq!(models["sonnet"]["modalities"]["input"], json!(["text","image"]));
+        let config = json!({"provider":{"local":converted["provider"]}});
+        let resolved = super::super::config::resolve_model(&config, Some("local/sonnet[1m]/variant/high"), &Default::default()).unwrap();
+        assert_eq!(resolved.model.id, "claude-sonnet-2[1m]");
+        assert_eq!(resolved.thinking_level.as_deref(), Some("high"));
+        let mut expanded = models.clone();
+        let mut explicit = provider["models"].as_object().unwrap().clone();
+        for model in explicit.values_mut() { model.as_object_mut().unwrap().remove("localModel"); }
+        merge_local_models(&mut expanded, &explicit);
+        assert_eq!(expanded, *models, "本地 effort 占位不能抹掉目录映射/能力");
+        let unavailable = convert_local(provider.clone(), "", &json!({"data":[{"id":"other"}]}), None).unwrap();
+        assert_eq!(unavailable["provider"]["models"], json!({"other":{}}));
+        assert!(convert_local(provider, "", &json!({"data":[]}), None).is_err());
+        let direct = convert_local(json!({"api":"anthropic-messages","options":{},"models":{"sonnet":{}}}), "", &Value::Null, None).unwrap();
+        assert_eq!(direct["provider"]["models"], json!({"sonnet":{}}), "自定义直连 alias 原样保留");
+    }
+
+    #[test]
+    fn partial_native_model_options_preserve_catalog_capabilities() {
+        let mut models = json!({"alias":{"reasoning":true,"limit":{"context":1000000,"output":64000},
+            "modalities":{"input":["text","image"]},"options":{"supportsThinkingToggle":false}}}).as_object().unwrap().clone();
+        merge_local_models(&mut models,json!({"alias":{"limit":{"output":2048}}}).as_object().unwrap());
+        assert_eq!(models["alias"]["limit"]["output"],2048);
+        assert_eq!(models["alias"]["limit"]["context"],1000000);
+        assert_eq!(models["alias"]["reasoning"],true);
+        assert_eq!(models["alias"]["options"]["supportsThinkingToggle"],false);
+        assert_eq!(models["alias"]["modalities"]["input"],json!(["text","image"]));
+    }
+
+    #[test]
+    fn sparse_local_models_keep_cached_capabilities_through_expand() {
+        const CHILD: &str = "NOVA_PRESETS_SPARSE_MODEL_TEST_ROOT";
+        if std::env::var_os(CHILD).is_none() {
+            // expand reads process_env: isolate fixtures without racing other tests or reading user credentials.
+            let root = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "lyra::presets::tests::sparse_local_models_keep_cached_capabilities_through_expand", "--nocapture"])
+                .env_clear().env(CHILD, root.path());
+            for key in ["HOME", "USERPROFILE", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "NOVA_DATA_DIR"] {
+                child.env(key, root.path());
+            }
+            // Windows 运行时 DLL 依赖 Cargo 注入的 PATH，隔离凭据时仍需保留。
+            for key in ["SystemRoot", "PATH"] {
+                if let Some(value) = std::env::var_os(key) { child.env(key, value); }
+            }
+            assert!(child.status().unwrap().success());
+            return;
+        }
+        let root = PathBuf::from(std::env::var_os(CHILD).unwrap());
+        std::fs::write(root.join("config.toml"), "model_provider='fixture'\n[model_providers.fixture]\nbase_url='http://127.0.0.1:9/v1'\nexperimental_bearer_token='fixture-key'\n").unwrap();
+        std::fs::write(root.join("settings.json"), r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9","ANTHROPIC_API_KEY":"fixture-key"}}"#).unwrap();
+        let cached = json!({"m":{
+            "limit":{"context":200000,"output":64000}, "modalities":{"input":["text","image"]},
+            "reasoning":true, "options":{"supportsThinkingToggle":false},
+            "variants":{"low":{"reasoningEffort":"low"}}
+        }});
+        std::fs::create_dir(root.join("alkaid")).unwrap();
+        std::fs::write(cache_path(&root), json!({"local":{"models":cached}}).to_string()).unwrap();
+        for source in ["codex", "claude-code"] {
+            let mut config = json!({"provider":{"local":{"preset":format!("local-{source}"),
+                "models":{"m":{"variants":{"high":{"reasoningEffort":"high"}},"limit":{"output":2048}}}
+            }}});
+            let mut ruled = config.clone();
+            ruled["provider"]["local"]["contextRules"] = json!([{ "keyword": "M", "context": 100000 }]);
+            expand(&mut ruled, &root);
+            let selected = super::super::config::resolve_model(&ruled, Some("local/m/variant/high"), &Default::default()).unwrap();
+            assert_eq!(selected.model.context_window, 100000, "{source}: rule overrides cached context");
+            assert_eq!(selected.model.max_output_tokens, 2048);
+            assert!(selected.model.supports_images);
+            expand(&mut config, &root);
+            let model = &config["provider"]["local"]["models"]["m"];
+            assert_eq!(model["limit"], json!({"context":200000,"output":2048}), "{source}");
+            for field in ["modalities", "reasoning", "options"] {
+                assert_eq!(model[field], cached["m"][field], "{source}: {field}");
+            }
+            assert_eq!(model["variants"], json!({"low":{"reasoningEffort":"low"},"high":{"reasoningEffort":"high"}}));
+            let selected = super::super::config::resolve_model(&config, Some("local/m/variant/high"), &Default::default()).unwrap();
+            assert_eq!(selected.model.context_window, 200000);
+            assert_eq!(selected.model.max_output_tokens, 2048);
+            assert!(selected.model.supports_images);
+            assert_eq!(selected.thinking_level.as_deref(), Some("high"));
+        }
+    }
+
+    #[test]
+    fn retired_antigravity_provider_is_not_a_generic_http_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!super::list().as_array().unwrap().iter().any(|p| p["id"] == "antigravity"));
+        let mut cfg = json!({"provider": {
+            "old": {"preset":"antigravity", "api":"openai-completions", "models":{"m":{}}},
+            "old-protocol": {"api":"antigravity"},
+            "antigravity": {"api":"openai-completions", "models":{"custom":{}}}
+        }});
+        super::expand(&mut cfg, dir.path());
+        assert_eq!(cfg["provider"].as_object().unwrap().len(), 1);
+        assert!(cfg["provider"]["antigravity"]["models"]["custom"].is_object());
+    }
+
+    #[test]
+    fn buddy_preset_is_unified_and_legacy_workbuddy_reuses_nova_login() {
+        let list = super::list();
+        assert_eq!(list.as_array().unwrap().iter().filter(|p| p["id"] == "codebuddy").count(), 1);
+        assert!(!list.as_array().unwrap().iter().any(|p| p["id"] == "workbuddy"));
+        assert_eq!(list.as_array().unwrap().iter().find(|p| p["id"] == "codebuddy").unwrap()["name"], "CodeBuddy");
+        let dir = tempfile::tempdir().unwrap();
+        let env = std::collections::HashMap::from([("CODEBUDDY_AUTH_TOKEN".into(), "cb-key".into()), ("WORKBUDDY_AUTH_TOKEN".into(), "wb-key".into())]);
+        // 旧 workbuddy 预设与 codebuddySource 选项都归一为同一个 CodeBuddy 登录，不再读 WORKBUDDY_*。
+        for raw in [json!({"preset":"workbuddy"}), json!({"preset":"codebuddy","options":{"codebuddySource":"workbuddy"}})] {
+            let preset = preset_of(&raw).unwrap();
+            let local = resolve_local(&raw, local_source(preset.id).unwrap(), &env, dir.path()).unwrap();
+            assert_eq!(local["api"], "codebuddy");
+            assert_eq!(local["options"]["apiKey"], "cb-key");
+            assert_eq!(local["options"]["headers"]["X-Product"], "CodeBuddy");
+            assert_eq!(local["options"]["baseURL"], "https://www.codebuddy.ai/v2");
+        }
+        let local = resolve_local(&json!({"preset":"codebuddy"}), "codebuddy", &env, dir.path()).unwrap();
+        assert_eq!(local["options"]["apiKey"], "cb-key");
+    }
+
+    #[test]
+    fn local_cli_apis_use_native_transport_and_cli_model_limits() {
+        for source in ["devin", "codebuddy"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("devin")).unwrap();
+            std::fs::write(dir.path().join("devin/credentials.toml"), "windsurf_api_key = 'native-key'\n").unwrap();
+            let path = dir.path().to_string_lossy().to_string();
+            let env = std::collections::HashMap::from([
+                ("APPDATA".into(), path.clone()), ("XDG_CONFIG_HOME".into(), path.clone()),
+                ("HOME".into(), path.clone()), ("USERPROFILE".into(), path.clone()),
+                ("CODEBUDDY_CONFIG_DIR".into(), path), ("CODEBUDDY_AUTH_TOKEN".into(), "native-key".into()),
+            ]);
+            let list = json!({ "data": [{ "id": "gpt-5-5-high", "name": "GPT-5.5 High Thinking",
+                "context_length": 272000, "top_provider": { "max_completion_tokens": 128000 }, "reasoning_options": [] }] });
+            let catalog = json!({ "openai": { "npm": "@ai-sdk/openai", "models": {
+                "gpt-5-5-high": { "reasoning": true, "reasoning_options": [{ "type": "effort", "values": ["low", "high"] }] }
+            } } });
+            let models = convert(&list, None, Some(&catalog), source);
+            let raw = json!({ "provider": { (source): { "preset": source, "options": { "apiKey": "stale-key" }, "models": models } } });
+            let mut local = resolve_local(&raw["provider"][source], source, &env, dir.path()).unwrap();
+            local["models"] = raw["provider"][source]["models"].clone();
+            let config = json!({ "provider": { (source): local } });
+            let resolved = super::super::config::resolve_model(&config, Some(&format!("{source}/gpt-5-5-high")), &Default::default()).unwrap();
+            assert!(resolved.model.base_url.starts_with("https://"));
+            assert_eq!(resolved.model.api, source);
+            assert!(!resolved.api_key.is_empty());
+            assert_ne!(resolved.api_key, "stale-key");
+            if source == "codebuddy" { assert!(resolved.model.requires_reasoning_content); }
+            assert_eq!(resolved.model.context_window, 272000);
+            assert_eq!(resolved.model.max_output_tokens, 128000);
+            assert!(!resolved.model.supports_reasoning_effort);
+            assert!(!resolved.model.supports_thinking_toggle);
+            assert!(config["provider"][source]["models"]["gpt-5-5-high"].get("variants").is_none());
+            assert_eq!(super::list().as_array().unwrap().iter().find(|p| p["id"] == source).unwrap()["local"], true);
+            assert_eq!(resolved.api_key, "native-key");
+            assert!(!dir.path().join("runtime").exists(), "native loading must not unpack or launch Node");
+        }
+    }
+
+    #[test]
+    fn server_support_follows_team_settings_and_preserves_model_protocols() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = json!({ "provider": { "team": { "preset": "server-support", "options": { "apiKey": "stale" } } } });
+        let mut config = raw.clone();
+        expand(&mut config, dir.path());
+        assert_eq!(config["provider"]["team"]["models"], json!({}));
+        assert!(resolve_local(&raw["provider"]["team"], "server-support", &Default::default(), dir.path()).is_err());
+        std::fs::create_dir_all(dir.path().join("alkaid")).unwrap();
+        let model_list = json!({ "data": [
+            { "id": "custom-chat", "supported_endpoints": ["/chat/completions"] },
+            { "id": "custom-responses", "supported_endpoints": ["/responses"] },
+            { "id": "custom-claude", "supported_endpoints": ["/messages"] }
+        ] });
+        let mut models = convert(&model_list, None, None, "commandcode");
+        models.get_mut("custom-responses").unwrap()["relayPath"] = json!("/gpt");
+        std::fs::write(cache_path(dir.path()), json!({ "team": { "models": models } }).to_string()).unwrap();
+        for token in ["alice/first", "alice/rotated"] {
+            std::fs::write(dir.path().join("settings.json"), json!({ "relayServer": " http://localhost:8320/ ", "relayToken": token }).to_string()).unwrap();
+            let mut config = raw.clone();
+            expand(&mut config, dir.path());
+            let provider = &config["provider"]["team"];
+            assert_eq!(provider["options"]["baseURL"], "http://localhost:8320/cc");
+            assert_eq!(provider["options"]["apiKey"], token);
+            assert_eq!(provider["name"], "server support");
+            assert_eq!(provider["models"].as_object().unwrap().len(), 3);
+            for (id, api) in [("custom-chat", DEFAULT_API), ("custom-responses", "openai-responses"), ("custom-claude", "anthropic-messages")] {
+                let resolved = super::super::config::resolve_model(&config, Some(&format!("team/{id}")), &Default::default()).unwrap();
+                assert_eq!(resolved.api_key, token);
+                assert_eq!(resolved.model.api, api);
+                assert!(resolved.model.command_code);
+                assert_eq!(resolved.model.base_url, if id == "custom-responses" { "http://localhost:8320/gpt" } else { "http://localhost:8320/cc" });
+            }
+        }
+        assert_eq!(raw["provider"]["team"]["options"]["apiKey"], "stale", "runtime credentials are not persisted into provider config");
+        assert!(list().as_array().unwrap().iter().any(|p| p["id"] == "server-support" && p["local"] == true));
+    }
+
+    #[test]
+    fn server_support_adapts_relay_provider_from_v2_provider_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("alkaid")).unwrap();
+        std::fs::write(
+            dir.path().join("settings.json"),
+            json!({ "relayServer": "http://localhost:8320", "relayToken": "alice" }).to_string(),
+        )
+        .unwrap();
+        let catalog = json!({
+            "opencode": {
+                "npm": "@ai-sdk/openai",
+                "models": {
+                    "claude-sonnet-4": {
+                        "name": "Claude Sonnet 4",
+                        "tool_call": true,
+                        "provider": { "npm": "@ai-sdk/anthropic" },
+                        "modalities": { "input": ["text", "image"] }
+                    },
+                    "deepseek-v4.1-flash": {
+                        "name": "DeepSeek V4.1 Flash",
+                        "tool_call": true,
+                        "provider": { "npm": "@ai-sdk/openai-compatible" }
+                    }
+                }
+            }
+        });
+        let opencode_preset = PRESETS.iter().find(|p| p.id == "opencode").unwrap();
+        let meta = catalog.get("opencode").cloned().unwrap();
+        let list_val = json!({ "data": [{ "id": "claude-sonnet-4" }, { "id": "deepseek-v4.1-flash" }] });
+        let models = convert(&list_val, Some(&meta), Some(&catalog), opencode_preset.id);
+        std::fs::write(
+            cache_path(dir.path()),
+            json!({
+                "server-support": {
+                    "relayPath": "/relay",
+                    "relayPreset": "opencode",
+                    "models": models
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = json!({ "provider": { "server-support": { "preset": "server-support" } } });
+        expand(&mut config, dir.path());
+
+        let claude = super::super::config::resolve_model(
+            &config,
+            Some("server-support/claude-sonnet-4"),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(claude.model.base_url, "http://localhost:8320/relay");
+        assert_eq!(claude.model.api, "anthropic-messages");
+        assert!(!claude.model.command_code);
+        assert_eq!(claude.api_key, "alice");
+
+        let ds = super::super::config::resolve_model(
+            &config,
+            Some("server-support/deepseek-v4.1-flash"),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(ds.model.base_url, "http://localhost:8320/relay");
+        assert_eq!(ds.model.api, "openai-completions");
+        assert!(!ds.model.command_code);
+
+        // 自定义 relayApi 时应继承为 provider 默认协议
+        std::fs::write(
+            cache_path(dir.path()),
+            json!({
+                "server-support": {
+                    "relayPath": "/custom",
+                    "relayPreset": "openai-compatible",
+                    "relayApi": "openai-responses",
+                    "models": { "custom-gpt": { "name": "Custom GPT" } }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut custom_config = json!({ "provider": { "server-support": { "preset": "server-support" } } });
+        expand(&mut custom_config, dir.path());
+        let custom = super::super::config::resolve_model(
+            &custom_config,
+            Some("server-support/custom-gpt"),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(custom.model.base_url, "http://localhost:8320/custom");
+        assert_eq!(custom.model.api, "openai-responses");
+        assert!(!custom.model.command_code);
+    }
+
+    #[test]
+    fn server_support_inherits_the_whole_model_route() {
+        let mut models = Map::from_iter([("b/m".to_string(), json!({"relayModel":"m", "relayPath":"/relay/b"}))]);
+        let mut info = json!({"model":"a/offline", "modelCandidates":["a/offline","b/m"], "computerModel":"ignored"});
+        apply_team_scene_routes(&mut models, &info, None).unwrap();
+        assert_eq!(models["b/m"]["relayPath"], "/relay/b");
+        info["modelRoute"] = json!("/v2/provider-route/model");
+        apply_team_scene_routes(&mut models, &info, None).unwrap();
+        assert_eq!(models["b/m"]["relayPath"], "/v2/provider-route/model");
+        let scenes = server_scene_models(&json!({"provider":{"team":{"preset":"server-support","models":models}}})).unwrap();
+        assert_eq!(scenes, json!({"lightweight":"team/b/m","coding":"team/b/m","computer":"team/b/m"}));
+        models.clear();
+        assert!(apply_team_scene_routes(&mut models, &info, None).is_err());
+    }
+
+    #[test]
+    fn server_support_multi_provider_and_specified_model() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("alkaid")).unwrap();
+        std::fs::write(
+            dir.path().join("settings.json"),
+            json!({ "relayServer": "http://localhost:8320", "relayToken": "alice" }).to_string(),
+        )
+        .unwrap();
+        let mut models = Map::new();
+        models.insert(
+            "opencode-go/deepseek-v4.1-flash".into(),
+            json!({
+                "name": "DeepSeek V4.1 Flash",
+                "relayPath": "/relay/opencode-go",
+                "relayPreset": "opencode-go",
+                "relayModel": "deepseek-v4.1-flash",
+                "variants": { "medium": { "reasoningEffort": "medium" }, "high": { "reasoningEffort": "high" } }
+            }),
+        );
+        models.insert(
+            "commandcode/qwen/qwen3.8-flash".into(),
+            json!({
+                "name": "Qwen 3.8 Flash",
+                "relayPath": "/relay/commandcode",
+                "relayPreset": "commandcode",
+                "relayModel": "qwen/qwen3.8-flash"
+            }),
+        );
+        apply_server_specified_model(&mut models, "opencode-go/deepseek-v4.1-flash/variant/high", None, "serverModel", "serverModelVariant").unwrap();
+        apply_server_specified_model(&mut models, "qwen/qwen3.8-flash", None, "serverComputer", "serverComputerVariant").unwrap();
+        assert_eq!(models["opencode-go/deepseek-v4.1-flash"]["serverModel"], true);
+        assert_eq!(models["opencode-go/deepseek-v4.1-flash"]["serverModelVariant"], "high");
+        assert_eq!(models["commandcode/qwen/qwen3.8-flash"]["serverComputer"], true);
+        assert!(apply_server_specified_model(&mut models, "missing/model", None, "serverModel", "serverModelVariant").is_err());
+        assert!(apply_server_specified_model(&mut models, "opencode-go/deepseek-v4.1-flash/variant/bogus", None, "serverModel", "serverModelVariant").is_err());
+
+        // 单条目 provider map（无前缀存储）应能匹配带 <id>/ 前缀的 model 指定，并支持 deepseek-flash 增强档位（niu-m / legend）
+        let mut single_models = Map::new();
+        single_models.insert(
+            "deepseek-v4.1-flash".into(),
+            json!({ "name": "DeepSeek V4.1 Flash", "variants": { "high": { "reasoningEffort": "high" } } }),
+        );
+        apply_server_specified_model(&mut single_models, "opencode-go/deepseek-v4.1-flash/variant/niu-m", Some("opencode-go"), "serverModel", "serverModelVariant").unwrap();
+        assert_eq!(single_models["deepseek-v4.1-flash"]["serverModel"], true);
+        assert_eq!(single_models["deepseek-v4.1-flash"]["serverModelVariant"], "niu-m");
+
+        std::fs::write(
+            cache_path(dir.path()),
+            json!({ "server-support": { "models": models } }).to_string(),
+        )
+        .unwrap();
+        let mut config = json!({ "provider": { "server-support": { "preset": "server-support" } } });
+        expand(&mut config, dir.path());
+
+        assert_eq!(
+            server_scene_models(&config),
+            Some(json!({
+                "lightweight": "server-support/opencode-go/deepseek-v4.1-flash/variant/high",
+                "coding": "server-support/opencode-go/deepseek-v4.1-flash/variant/high",
+                "computer": "server-support/opencode-go/deepseek-v4.1-flash/variant/high",
+            }))
+        );
+
+        let oc = super::super::config::resolve_model(
+            &config,
+            Some("server-support/opencode-go/deepseek-v4.1-flash"),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(oc.model.id, "deepseek-v4.1-flash");
+        assert_eq!(oc.model.base_url, "http://localhost:8320/relay/opencode-go");
+        assert!(!oc.model.command_code);
+
+        let cc = super::super::config::resolve_model(
+            &config,
+            Some("server-support/commandcode/qwen/qwen3.8-flash"),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(cc.model.id, "qwen/qwen3.8-flash");
+        assert_eq!(cc.model.base_url, "http://localhost:8320/relay/commandcode");
+        assert!(cc.model.command_code);
+    }
+
+    #[tokio::test]
+    async fn local_presets_fetch_all_pages_despite_selected_model_and_keep_private_options() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for source in ["codex", "claude-code"] {
+            let dir = tempfile::tempdir().unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let (variable, api) = if source == "codex" {
+                std::fs::write(dir.path().join("config.toml"), format!(r#"
+model = "selected"
+model_provider = "proxy"
+model_reasoning_effort = "high"
+[model_providers.proxy]
+base_url = "{base}/v1"
+env_key = "TEST_KEY"
+"#)).unwrap();
+                ("CODEX_HOME", "openai-responses")
+            } else {
+                std::fs::write(dir.path().join("settings.json"), json!({
+                    "model": "selected", "effortLevel": "high", "env": {
+                        "ANTHROPIC_BASE_URL": base, "ANTHROPIC_AUTH_TOKEN": "test-token"
+                    }
+                }).to_string()).unwrap();
+                ("CLAUDE_CONFIG_DIR", "anthropic-messages")
+            };
+            let env = std::collections::HashMap::from([
+                (variable.into(), dir.path().to_string_lossy().into_owned()),
+                ("TEST_KEY".into(), "test-token".into()),
+            ]);
+            let config = json!({ "preset": format!("local-{source}"), "options": {
+                "apiKey": "stale-key", "temperature": 0.5, "headers": {"X-Route": "test"}
+            }, "models": { "old-cache-only": {} } });
+            let provider = resolve_local(&config, source, &env, dir.path()).unwrap();
+            assert_eq!(provider["api"], api);
+            assert!(provider["models"].get("old-cache-only").is_none());
+            assert_eq!(provider["options"]["temperature"], 0.5);
+            assert_eq!(provider["name"], if source == "codex" { "本地 Codex" } else { "本地 Claude Code" });
+            let server = tokio::spawn(async move {
+                for page in 0..3 {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    let mut buf = [0; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = socket.read(&mut buf).await.unwrap();
+                        assert!(n > 0);
+                        request.extend_from_slice(&buf[..n]);
+                    }
+                    let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+                    assert!(request.starts_with(if page == 1 { "get /v1/models?after_id=selected " } else { "get /v1/models " }));
+                    assert!(request.contains("authorization: bearer test-token\r\n"));
+                    assert!(request.contains("x-route: test\r\n"));
+                    assert!(!request.contains("stale-key"));
+                    if source == "claude-code" { assert!(request.contains("anthropic-version: 2023-06-01\r\n")); }
+                    if page == 2 {
+                        socket.write_all(b"HTTP/1.1 503 Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await.unwrap();
+                        continue;
+                    }
+                    let body = if page == 0 {
+                        json!({"data":[{"id":"selected"}],"has_more":true,"last_id":"selected"})
+                    } else {
+                        json!({"data":[{"id":"another","name":"另一个模型"}],"has_more":false})
+                    }.to_string();
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                }
+            });
+            let mut catalog = Some(json!({ "test": { "models": { "selected": {
+                "reasoning": true, "limit": {"context": 100000},
+                "reasoning_options": [{"type":"effort","values":["low","high"]}]
+            } } } }));
+            let models = tokio::time::timeout(Duration::from_secs(5), fetch_local_models(
+                &reqwest::Client::builder().no_proxy().build().unwrap(), provider.clone(), &mut catalog, &env
+            )).await.unwrap().unwrap();
+            assert_eq!(models.len(), 2);
+            assert_eq!(models["another"]["name"], "另一个模型");
+            assert_eq!(models["selected"]["limit"]["context"], 100000);
+            assert_eq!(models["selected"]["options"]["reasoningEffort"], "high");
+            assert_eq!(models["selected"]["variants"]["low"]["reasoningEffort"], "low");
+            assert!(models.values().all(|m| m.get("api").is_none()));
+            let mut expanded = models.clone();
+            merge_local_models(&mut expanded, provider["models"].as_object().unwrap());
+            assert_eq!(expanded, models, "展开本地选择不能丢掉缓存中的能力和档位");
+            let failed = tokio::time::timeout(Duration::from_secs(5), fetch_local_models(
+                &reqwest::Client::builder().no_proxy().build().unwrap(), provider, &mut catalog, &env
+            )).await.unwrap();
+            assert!(failed.unwrap_err().contains("503"), "失败时不得返回单模型列表覆盖完整缓存");
+            server.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn local_import_keeps_configured_protocol_and_effort_with_or_without_catalog() {
+        let provider = json!({ "api": "openai-responses", "options": {
+            "baseURL": "https://proxy.example/v1", "apiKey": "test-key"
+        }, "models": { "custom/model": {
+            "reasoning": true, "options": { "reasoningEffort": "high" },
+            "variants": { "high": { "reasoningEffort": "high" } }
+        } } });
+        let catalog = json!({ "upstream": { "models": { "custom/model": {
+            "reasoning": true, "reasoning_options": [{ "type": "effort", "values": ["low", "high"] }]
+        } } } });
+        for catalog in [None, Some(&catalog)] {
+            let imported = convert_local(provider.clone(), "custom/model", &Value::Null, catalog).unwrap();
+            assert_eq!(imported["model"], "custom/model/variant/high");
+            assert_eq!(imported["provider"]["api"], "openai-responses");
+            assert_eq!(imported["provider"]["options"]["apiKey"], "test-key");
+            assert_eq!(imported["provider"]["models"]["custom/model"]["variants"]["low"].is_object(), catalog.is_some());
+        }
+        let provider = json!({ "api": "anthropic-messages", "options": { "baseURL": "https://api.example" }, "models": {} });
+        assert!(convert_local(provider.clone(), "", &Value::Null, None).is_err());
+        let imported = convert_local(provider, "", &json!({ "data": [{ "id": "from-api", "supported_endpoints": ["/responses"] }] }), None).unwrap();
+        assert_eq!(imported["model"], "from-api");
+        assert!(imported["provider"]["models"]["from-api"].get("api").is_none());
+    }
+
+    #[test]
+    fn degraded_cache_without_model_catalog_expires_quickly() {
+        let fresh = json!({ "fingerprint": "p", "fetchedAt": 1000, "models": {} });
+        assert!(cache_fresh(&fresh, "p", 1000 + CACHE_TTL_SECS - 1));
+        assert!(!cache_fresh(&fresh, "p", 1000 + CACHE_TTL_SECS));
+        assert!(!cache_fresh(&fresh, "q", 1000));
+        let degraded = json!({ "fingerprint": "p", "fetchedAt": 1000, "noCatalog": true, "models": {} });
+        assert!(cache_fresh(&degraded, "p", 1000 + NO_CATALOG_CACHE_TTL_SECS - 1));
+        assert!(!cache_fresh(&degraded, "p", 1000 + NO_CATALOG_CACHE_TTL_SECS));
+    }
+
+    #[test]
+    fn converts_commandcode_and_models_dev_lists() {
+        let cc = json!({ "data": [
+            { "id": "claude-opus-5-5", "name": "Claude Opus 5.5", "context_length": 1000000, "supported_endpoints": ["/messages"] },
+            { "id": "deepseek/deepseek-v4-pro", "context_length": 1000000, "supported_endpoints": ["/chat/completions", "/responses"] },
+            { "id": "jev-1", "supported_endpoints": ["/systemone"] },
+            { "id": "odd", "supported_endpoints": ["/systemone"] },
+        ]});
+        let models = convert(&cc, None, None, "");
+        assert_eq!(models["claude-opus-5-5"], json!({ "api": "anthropic-messages", "name": "Claude Opus 5.5", "limit": { "context": 1000000 } }));
+        assert_eq!(models["deepseek/deepseek-v4-pro"], json!({ "limit": { "context": 1000000 } }));
+        assert!(!models.contains_key("jev-1") && !models.contains_key("odd"));
+
+        let zen = json!({ "data": [{ "id": "gpt-6" }, { "id": "glm-5.3" }, { "id": "gemini-4" }, { "id": "new-model" }] });
+        let meta = json!({ "npm": "@ai-sdk/openai-compatible", "models": {
+            "gpt-6": { "name": "GPT-6", "provider": { "npm": "@ai-sdk/openai" }, "reasoning": true,
+                "reasoning_options": [{ "type": "effort", "values": ["low", "high"] }],
+                "modalities": { "input": ["text", "image", "pdf"] }, "limit": { "context": 400000, "output": 128000 } },
+            "glm-5.3": { "name": "GLM-5.3", "reasoning": true, "reasoning_options": [{ "type": "toggle" }] },
+            "gemini-4": { "provider": { "npm": "@ai-sdk/google" } },
+        }});
+        let models = convert(&zen, Some(&meta), None, "");
+        assert_eq!(models["gpt-6"], json!({
+            "api": "openai-responses", "name": "GPT-6", "limit": { "context": 400000, "output": 128000 },
+            "modalities": { "input": ["text", "image"] }, "reasoning": true,
+            "options": { "supportsReasoningEffort": true, "supportsThinkingToggle": false },
+            "variants": { "low": { "reasoningEffort": "low" }, "high": { "reasoningEffort": "high" } },
+        }));
+        assert_eq!(models["glm-5.3"], json!({ "name": "GLM-5.3", "reasoning": true,
+            "options": { "supportsReasoningEffort": false, "supportsThinkingToggle": true } }));
+        assert!(!models.contains_key("gemini-4") && models.contains_key("new-model"));
+
+        // /models 不可用（如 MiniMax 的 Anthropic 端点）：整份采用 models.dev，跳过弃用与不支持工具的模型。
+        let minimax = json!({ "npm": "@ai-sdk/anthropic", "models": {
+            "m3": { "name": "M3", "interleaved": { "field": "reasoning_content" } },
+            "old": { "status": "deprecated" },
+            "research": { "tool_call": false },
+        }});
+        let models = convert(&Value::Null, Some(&minimax), None, "");
+        assert_eq!(Value::Object(models), json!({ "m3": {
+            "api": "anthropic-messages", "name": "M3",
+            "options": { "requiresReasoningContentOnAssistantMessages": true },
+        }}));
+    }
+
+    #[test]
+    fn compatible_provider_uses_its_own_output_limit_before_cross_provider_catalog() {
+        let id = "deepseek/deepseek-v4.1-flash";
+        let catalog = json!({
+            "deepseek": { "models": { "deepseek-v4.1-flash": {
+                "limit": { "context": 1_048_576, "output": 1_048_576 }
+            } } },
+            "commandcode": { "models": { id: {
+                "canonical_model_id": "deepseek/deepseek-v4.1-flash",
+                "limit": { "context": 1_000_000, "output": 384_000 },
+                "reasoning": true, "reasoning_options": [{ "type": "effort", "values": ["high"] }]
+            } } }
+        });
+        let mut list = json!({ "data": [{ "id": id, "context_length": 1_000_000,
+            "supported_endpoints": ["/chat/completions"] }] });
+        let models = convert(&list, None, Some(&catalog), "commandcode");
+        assert_eq!(models[id]["limit"], json!({ "context": 1_000_000, "output": 384_000 }));
+        assert!(models[id].get("api").is_none(), "catalog must not switch the live endpoint's protocol");
+        assert_eq!(models[id]["variants"]["high"]["reasoningEffort"], "high");
+        let config = json!({ "provider": { "cc": { "api": DEFAULT_API, "options": { "baseURL": "https://api.commandcode.ai/provider/v1" }, "models": models } } });
+        let resolved = super::super::config::resolve_model(&config, Some(&format!("cc/{id}")), &Default::default()).unwrap();
+        assert_eq!(resolved.model.context_window, 1_000_000);
+        assert_eq!(resolved.model.max_output_tokens, 384_000);
+        // /models 的显式值仍优先，不能被目录中的旧上限压低。
+        list["data"][0]["top_provider"] = json!({ "max_completion_tokens": 393_216 });
+        assert_eq!(convert(&list, None, Some(&catalog), "commandcode")[id]["limit"]["output"], 393_216);
+        assert_eq!(convert(&list, None, Some(&catalog), "unknown")[id]["limit"]["output"], 393_216);
+        list["data"][0].as_object_mut().unwrap().remove("top_provider");
+        assert_eq!(convert(&list, None, Some(&catalog), "unknown")[id]["limit"]["output"], 1_048_576);
+    }
+
+    #[test]
+    fn expand_fills_preset_defaults_and_merges_cache() {
+        let root = std::env::temp_dir().join(format!("lyra-presets-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("alkaid")).unwrap();
+        std::fs::write(cache_path(&root), json!({ "cc": { "models": { "a": {}, "b": { "name": "B" } } } }).to_string()).unwrap();
+        let mut config = json!({ "provider": {
+            "cc": { "preset": "commandcode", "options": { "apiKey": "k" }, "models": { "b": { "name": "mine" } } },
+            "plain": { "api": "openai-completions", "options": { "baseURL": "x" }, "models": { "m": {} } },
+        }});
+        expand(&mut config, &root);
+        let cc = &config["provider"]["cc"];
+        assert_eq!(cc["options"]["baseURL"], "https://api.commandcode.ai/provider/v1");
+        assert_eq!(cc["name"], "Command Code");
+        assert_eq!(cc["models"], json!({ "a": {}, "b": { "name": "mine" } }));
+        assert_eq!(config["provider"]["plain"]["models"], json!({ "m": {} }));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn context_rules_override_catalog_but_preserve_manual_limits_and_cache() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("alkaid")).unwrap();
+        let cache = json!({ "cc": { "models": {
+            "vendor/HAIKU-new": { "limit": { "context": 400000, "output": 32000 }, "variants": { "high": {} } },
+            "alias": { "name": "Claude Haiku", "limit": { "context": 200000 } },
+            "haiku-manual": { "limit": { "context": 200000 } },
+            "other": { "limit": { "context": 300000 } }
+        } } });
+        let cache_text = cache.to_string();
+        std::fs::write(cache_path(root.path()), &cache_text).unwrap();
+        let raw = json!({ "provider": {
+            "cc": { "preset": "commandcode", "contextRules": [
+                { "keyword": " HAIKU ", "context": 100000 },
+                { "keyword": "claude", "context": 150000 }
+            ], "models": { "haiku-manual": { "limit": { "context": 64000, "output": 2048 } } } },
+            "plain": { "api": "openai-completions", "options": { "baseURL": "http://x" },
+                "contextRules": [{ "keyword": "haiku", "context": 80000 }],
+                "models": { "vendor": { "haiku": {} }, "haiku-explicit": { "limit": { "context": 120000 } } } },
+            "untouched": { "models": { "haiku": { "limit": { "context": 250000 } } } }
+        } });
+        let mut config = raw.clone();
+        super::super::config::validate_context_rules(&config).unwrap();
+        expand(&mut config, root.path());
+        let cc = &config["provider"]["cc"]["models"];
+        assert_eq!(cc["vendor/HAIKU-new"]["limit"]["context"], 100000);
+        assert_eq!(cc["vendor/HAIKU-new"]["limit"]["output"], 32000);
+        assert_eq!(cc["alias"]["limit"]["context"], 100000);
+        assert_eq!(cc["haiku-manual"]["limit"]["context"], 64000);
+        assert_eq!(cc["haiku-manual"]["limit"]["output"], 2048);
+        assert_eq!(cc["other"]["limit"]["context"], 300000);
+        assert_eq!(config["provider"]["plain"]["models"]["vendor"]["haiku"]["limit"]["context"], 80000);
+        assert_eq!(config["provider"]["plain"]["models"]["haiku-explicit"]["limit"]["context"], 120000);
+        assert_eq!(config["provider"]["untouched"], raw["provider"]["untouched"]);
+        let resolved = super::super::config::resolve_model(&config, Some("cc/vendor/HAIKU-new/variant/high"), &Default::default()).unwrap();
+        assert_eq!(resolved.model.context_window, 100000);
+        assert!(super::super::config::model_options(&config).iter().any(|option|
+            option["value"] == "cc/vendor/HAIKU-new/variant/high" && option["_meta"]["contextWindow"] == 100000));
+        let mut reordered = raw.clone();
+        reordered["provider"]["cc"]["contextRules"].as_array_mut().unwrap().reverse();
+        expand(&mut reordered, root.path());
+        assert_eq!(reordered["provider"]["cc"]["models"]["alias"]["limit"]["context"], 150000);
+        let mut removed = raw.clone();
+        removed["provider"]["cc"].as_object_mut().unwrap().remove("contextRules");
+        expand(&mut removed, root.path());
+        assert_eq!(removed["provider"]["cc"]["models"]["vendor/HAIKU-new"]["limit"]["context"], 400000);
+        assert_eq!(std::fs::read_to_string(cache_path(root.path())).unwrap(), cache_text);
+    }
+
+    #[test]
+    fn opendesign_preset_uses_cloud_api_defaults() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = json!({ "provider": {
+            "od": { "preset": "opendesign", "options": { "apiKey": "test-key" } }
+        }});
+        expand(&mut config, root.path());
+        let provider = &config["provider"]["od"];
+        assert_eq!(provider["name"], "OpenDesign");
+        assert_eq!(provider["api"], "openai-completions");
+        assert_eq!(provider["options"], json!({
+            "baseURL": "https://amr-link.open-design.ai/v1", "apiKey": "test-key"
+        }));
+        assert!(list().as_array().unwrap().contains(&json!({
+            "id": "opendesign", "name": "OpenDesign",
+            "baseURL": "https://amr-link.open-design.ai/v1", "local": false
+        })));
+    }
+
+    #[test]
+    fn opendesign_eco_aligns_with_v41_flash() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("alkaid")).unwrap();
+        std::fs::write(cache_path(root.path()), json!({ "od": { "models": {
+            "deepseek-v4.1-flash": {
+                "name": "DeepSeek V4.1 Flash", "reasoning": true,
+                "modalities": { "input": ["text", "image"] },
+                "limit": { "context": 1_048_000, "output": 128_000 },
+                "options": { "requiresReasoningContentOnAssistantMessages": true },
+                "variants": { "high": { "reasoningEffort": "high" } }
+            },
+            "deepseek-v4.1-flash-eco": { "limit": { "context": 1_048_000, "output": 128_000 } }
+        } } }).to_string()).unwrap();
+        let mut config = json!({ "provider": { "od": { "preset": "opendesign" } } });
+        expand(&mut config, root.path());
+        let models = &config["provider"]["od"]["models"];
+        let eco = &models["deepseek-v4.1-flash-eco"];
+        assert_eq!(eco["modalities"], models["deepseek-v4.1-flash"]["modalities"]);
+        assert_eq!(eco["variants"], models["deepseek-v4.1-flash"]["variants"]);
+        assert_eq!(eco["options"], models["deepseek-v4.1-flash"]["options"]);
+        assert_eq!(eco["limit"], models["deepseek-v4.1-flash"]["limit"]);
+        assert_eq!(eco["name"], "DeepSeek V4.1 Flash Eco");
+        // 手写条目是整条替换；只写名字时同样不能丢能力。
+        let mut renamed = json!({ "provider": { "od": { "preset": "opendesign",
+            "models": { "deepseek-v4.1-flash-eco": { "name": "Eco 便宜版" } } } } });
+        expand(&mut renamed, root.path());
+        let eco = &renamed["provider"]["od"]["models"]["deepseek-v4.1-flash-eco"];
+        assert_eq!(eco["name"], "Eco 便宜版");
+        assert_eq!(eco["modalities"]["input"], json!(["text", "image"]));
+    }
+
+    #[test]
+    fn opendesign_models_use_live_limits_without_changing_protocol() {
+        let mut list = json!({ "data": [{ "id": "m",
+            "architecture": { "input_modalities": ["text", "image"] },
+            "metadata": { "context_limit": 1_000_000, "output_budget": 32_000 }
+        }] });
+        let catalog = json!({ "anthropic": { "npm": "@ai-sdk/anthropic", "models": {
+            "m": { "limit": { "context": 200_000, "output": 64_000 } }
+        } } });
+        let models = convert(&list, None, Some(&catalog), "opendesign");
+        assert_eq!(models["m"]["limit"], json!({ "context": 1_000_000, "output": 32_000 }));
+        assert_eq!(models["m"]["modalities"]["input"], json!(["text", "image"]));
+        assert!(models["m"].get("api").is_none());
+        assert_eq!(convert(&list, None, Some(&catalog), "openai-compatible")["m"]["limit"],
+            json!({ "context": 200_000, "output": 64_000 }));
+        list["data"][0]["metadata"] = json!({ "context_limit": 0, "output_budget": "invalid" });
+        assert_eq!(convert(&list, None, Some(&catalog), "opendesign")["m"]["limit"],
+            json!({ "context": 200_000, "output": 64_000 }));
+    }
+
+    #[tokio::test]
+    async fn compatible_presets_fill_reasoning_without_changing_protocol() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let catalog = json!({
+            "aaa-relay": { "models": { "claude-opus-5-5": {
+                "canonical_model_id": "anthropic/claude-opus-5-5", "reasoning": false
+            } } },
+            "anthropic": { "npm": "@ai-sdk/anthropic", "models": {
+                "claude-opus-5-5": { "reasoning": true,
+                    "reasoning_options": [{ "type": "effort", "values": ["low", "high"] }] }
+            } },
+            "deepseek": { "models": {
+                "deepseek-flash": { "canonical_model_id": "deepseek/deepseek-v4.1-flash", "reasoning": true,
+                    "reasoning_options": [{ "type": "effort", "values": ["high", "max"] }] }
+            } },
+            "google": { "npm": "@ai-sdk/google", "models": {
+                "gemini-test": { "reasoning": true, "reasoning_options": [{ "type": "effort", "values": ["low", "high"] }] }
+            } },
+        });
+        let list = json!({ "data": [
+            { "id": "claude-opus-5-5", "supported_endpoints": ["/messages"] },
+            { "id": "deepseek/deepseek-v4.1-flash", "supported_endpoints": ["/chat/completions", "/responses"] },
+            { "id": "Google/Gemini-Test" },
+            { "id": "unknown" },
+        ] });
+        for preset_id in ["commandcode", "opendesign", "openai-compatible"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let body = list.to_string();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&buf[..n]);
+                }
+                assert!(request.starts_with(b"GET /models "));
+                socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            });
+            let preset = PRESETS.iter().find(|p| p.id == preset_id).unwrap();
+            let models = fetch_models(&reqwest::Client::builder().no_proxy().build().unwrap(), preset,
+                &url, "", &mut Some(catalog.clone())).await.unwrap();
+            server.await.unwrap();
+            assert_eq!(models["claude-opus-5-5"]["api"], "anthropic-messages");
+            assert_eq!(models["claude-opus-5-5"]["variants"]["high"]["reasoningEffort"], "high");
+            assert_eq!(models["deepseek/deepseek-v4.1-flash"]["variants"]["max"]["reasoningEffort"], "max");
+            assert!(models["Google/Gemini-Test"].get("api").is_none());
+            assert_eq!(models["Google/Gemini-Test"]["reasoning"], true);
+            assert_eq!(models["unknown"], json!({}));
+            let config = json!({ "model": "p/deepseek/deepseek-v4.1-flash",
+                "provider": { "p": { "api": DEFAULT_API, "options": { "baseURL": url }, "models": models } } });
+            assert!(super::super::config::default_model(&config).unwrap().starts_with("p/deepseek/deepseek-v4.1-flash/variant/"));
+            let selection = "p/deepseek/deepseek-v4.1-flash/variant/max";
+            assert!(super::super::config::model_options(&config).iter().any(|o| o["value"] == selection));
+            let resolved = super::super::config::resolve_model(&config, Some(selection), &Default::default()).unwrap();
+            assert_eq!(resolved.thinking_level.as_deref(), Some("max"));
+            assert!(resolved.model.reasoning);
+            assert_eq!(resolved.model.api, DEFAULT_API);
+        }
+    }
+
+    #[test]
+    fn explicit_reasoning_metadata_takes_precedence() {
+        let meta = json!({ "models": { "m": { "reasoning": true,
+            "reasoning_options": [{ "type": "effort", "values": ["low", "high"] }] } } });
+        for (fields, expected) in [
+            (json!({ "reasoning": false }), json!({})),
+            (json!({ "reasoning_options": [] }), json!({ "reasoning": true,
+                "options": { "supportsReasoningEffort": false, "supportsThinkingToggle": false } })),
+            (json!({ "reasoning_options": [{ "type": "effort", "values": ["max", "", null, 1] }] }),
+                json!({ "reasoning": true, "options": { "supportsReasoningEffort": true, "supportsThinkingToggle": false },
+                    "variants": { "max": { "reasoningEffort": "max" } } })),
+        ] {
+            let mut entry = fields;
+            entry["id"] = json!("m");
+            let models = convert(&json!({ "data": [entry] }), Some(&meta), None, "");
+            assert_eq!(models["m"], expected);
+        }
+        let models = convert(&json!({ "data": [{ "id": "custom", "reasoning_options": [
+            { "type": "effort", "values": ["medium"] }
+        ] }] }), None, None, "");
+        assert_eq!(models["custom"]["variants"]["medium"]["reasoningEffort"], "medium");
+        assert_eq!(models["custom"]["reasoning"], true);
+        let models = convert(&json!({ "data": [{ "id": "custom", "reasoning_options": [
+            { "type": "effort", "values": ["high"] }
+        ] }] }), Some(&json!({ "models": { "custom": { "reasoning": false } } })), None, "");
+        assert_eq!(models["custom"]["variants"]["high"]["reasoningEffort"], "high");
+    }
+
+    #[test]
+    fn native_model_constraints_are_scoped_to_the_endpoint() {
+        let meta = json!({ "models": {
+            "kimi-k2.6": { "reasoning": true, "reasoning_options": [{ "type": "toggle" }] },
+            "kimi-k2.7-code": { "reasoning": true, "reasoning_options": [] },
+            "kimi-k3": { "reasoning": true, "reasoning_options": [{ "type": "effort", "values": ["low", "high", "max"] }] },
+            "glm-5.3": { "reasoning": true, "reasoning_options": [{ "type": "effort", "values": ["low", "high", "max"] }] },
+            "qwen3.5-plus": { "reasoning": true, "reasoning_options": [{ "type": "toggle" }] },
+            "MiniMax-M3": { "reasoning": true, "reasoning_options": [{ "type": "toggle" }] },
+            "MiniMax-M3.1-Flash-Preview": { "reasoning": true, "reasoning_options": [{ "type": "effort", "values": ["low", "medium", "high", "xhigh", "max"] }] }
+        }});
+        for (preset, id, format, toggle, effort) in [
+            ("moonshotai", "kimi-k2.6", "moonshot", true, false),
+            ("moonshotai-cn", "kimi-k2.7-code", "moonshot", false, false),
+            ("moonshotai", "kimi-k3", "kimi", false, true),
+            ("zai-coding-plan", "glm-5.3", "zai", false, true),
+            ("alibaba-cn", "qwen3.5-plus", "qwen", true, false),
+            ("minimax-cn", "MiniMax-M3", "minimax", true, false),
+            ("minimax-cn", "MiniMax-M3.1-Flash-Preview", "minimax", false, true),
+        ] {
+            let list = json!({ "data": [{ "id": id }] });
+            let models = convert(&list, Some(&meta), None, preset);
+            let config = json!({ "provider": { "p": { "api": DEFAULT_API,
+                "options": { "baseURL": "https://example.test", "temperature": 0.7, "topP": 0.3 }, "models": models } } });
+            let resolved = super::super::config::resolve_model(&config, Some(&format!("p/{id}")), &Default::default()).unwrap();
+            assert_eq!(resolved.model.thinking_format.as_deref(), Some(format), "{id}");
+            assert_eq!(resolved.model.supports_thinking_toggle, toggle, "{id}");
+            assert_eq!(resolved.model.supports_reasoning_effort, effort, "{id}");
+            assert_eq!(resolved.model.max_tokens_field, "max_tokens");
+            assert!(!resolved.model.extra_options.contains_key("supportsThinkingToggle"));
+            if id.starts_with("kimi") { assert_eq!(resolved.model.temperature, None); assert_eq!(resolved.model.top_p, None); }
+            let gateway = convert(&list, Some(&meta), None, "openai-compatible");
+            assert!(gateway[id].pointer("/options/thinkingFormat").is_none());
+        }
+    }
+
+    #[test]
+    fn live_list_and_openrouter_capabilities_override_the_catalog() {
+        let meta = json!({ "models": { "old": { "reasoning": true }, "fresh": { "tool_call": false } } });
+        assert!(convert(&json!({"data":[]}), Some(&meta), None, "openrouter").is_empty());
+        let models = convert(&json!({ "data": [
+            { "id": "fresh", "supported_parameters": ["tools", "reasoning"], "context_length": 1000000,
+                "top_provider": { "max_completion_tokens": 64000 }, "architecture": { "input_modalities": ["text", "image"] },
+                "reasoning": { "mandatory": true, "supported_efforts": ["none", "low", "high"], "default_effort": "high" } },
+            { "id": "embedding", "supported_parameters": [] }
+        ] }), Some(&meta), None, "openrouter");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models["fresh"]["limit"]["output"], 64000);
+        assert_eq!(models["fresh"]["modalities"]["input"], json!(["text", "image"]));
+        assert_eq!(models["fresh"]["options"]["thinkingFormat"], "openrouter");
+        assert_eq!(models["fresh"]["options"]["supportsThinkingToggle"], false);
+        assert_eq!(models["fresh"]["options"]["reasoningEffort"], "high");
+        assert!(models["fresh"]["variants"].get("none").is_none());
+        assert!(models["fresh"]["variants"].get("high").is_some());
+    }
+
+    #[test]
+    fn local_claude_1m_models_inherit_reasoning_and_remain_selectable() {
+        let catalog = json!({"anthropic":{"models":{
+            "claude-haiku-5-5":{"reasoning":true,"reasoning_options":[
+                {"type":"effort","values":["low","medium","high","xhigh","max"]}
+            ]},
+            "claude-sonnet-4-6":{"reasoning":true,"reasoning_options":[
+                {"type":"effort","values":["low","medium","high","max"]},{"type":"budget_tokens","min":1024}
+            ]},
+            "claude-haiku-4-5":{"reasoning":true,"reasoning_options":[{"type":"budget_tokens","min":1024}]}
+        }}});
+        for base in ["claude-haiku-5-5", "claude-sonnet-4-6", "claude-haiku-4-5"] {
+            for suffix in ["[1m]", "-1m"] {
+                let id = format!("{base}{suffix}");
+                // 复现本地配置独有的 1M ID：/models 只返回原模型，变体由本地配置追加。
+                let provider = json!({"api":"anthropic-messages","options":{"baseURL":"https://proxy.example"},
+                    "models":{id.clone():{}}});
+                let imported = convert_local(provider.clone(), &id, &json!({"data":[{"id":base}]}), Some(&catalog)).unwrap();
+                let models = &imported["provider"]["models"];
+                for field in ["reasoning", "variants", "options"] {
+                    assert_eq!(models[&id][field], models[base][field], "{id}: {field}");
+                }
+                assert_eq!(models[&id]["limit"]["context"], 1_000_000, "{id}: 1M 变体上下文按变体");
+                let config = json!({"provider":{"local":imported["provider"]}});
+                let choices = super::super::config::model_options(&config);
+                if base == "claude-haiku-4-5" {
+                    assert!(models[&id].get("variants").is_none(), "无档位的原模型不能凭空补档位");
+                    assert!(choices.iter().any(|o| o["value"] == format!("local/{id}")));
+                    continue;
+                }
+                assert!(choices.iter().any(|o| o["value"] == format!("local/{id}/variant/high")));
+                assert_eq!(models[&id]["options"]["thinkingFormat"], "anthropic");
+                let default = if base == "claude-haiku-5-5" { "medium" } else { "high" };
+                assert_eq!(imported["model"], format!("{id}/variant/{default}"));
+                // 普通 provider 走相同继承路径；显式 API 能力优先于原模型。
+                let mut entry = json!({"id":id,"supported_endpoints":["/messages"],"context_length":1_000_000});
+                let direct = convert(&json!({"data":[entry]}), None, Some(&catalog), "commandcode");
+                assert_eq!(direct[&id]["variants"], models[&id]["variants"]);
+                assert_eq!(direct[&id]["options"], models[&id]["options"]);
+                assert_eq!(direct[&id]["limit"]["context"], 1_000_000);
+                entry["reasoning_options"] = json!([{"type":"effort","values":["max"]}]);
+                let explicit = convert_local(provider, &id, &json!({"data":[entry]}), Some(&catalog)).unwrap();
+                let model = &explicit["provider"]["models"][&id];
+                assert_eq!(model["variants"], json!({"max":{"reasoningEffort":"max"}}));
+                assert!(model["options"].get("reasoningEffort").is_none(), "不能下发显式能力以外的默认档位");
+            }
+        }
+        let exact = json!({"anthropic":{"models":{
+            "claude-haiku-5-5":{"reasoning":true}, "claude-haiku-5-5[1m]":{"reasoning":false}
+        }}});
+        assert_eq!(reasoning_catalog_model(Some(&exact), "claude-haiku-5-5[1m]").unwrap()["reasoning"], false);
+    }
+
+    #[test]
+    fn protocols_and_claude_thinking_follow_model_capabilities() {
+        let catalog = json!({ "anthropic": { "models": {
+            "claude-opus-5-5": { "reasoning": true, "reasoning_options": [{"type":"effort","values":["low","medium","high","xhigh","max"]}] },
+            "claude-opus-4-5": { "reasoning": true, "reasoning_options": [{"type":"effort","values":["low","medium","high"]},{"type":"budget_tokens","min":1024}] }
+        } } });
+        let models = convert(&json!({"data":[
+            {"id":"gpt-6-astra","supported_endpoints":["/chat/completions","/responses"]},
+            {"id":"gpt-6.1-sol","supported_endpoints":["/chat/completions"]},
+            {"id":"claude-opus-5-5","supported_endpoints":["/messages"]},
+            {"id":"claude-opus-4-5","supported_endpoints":["/messages"]}
+        ]}), None, Some(&catalog), "commandcode");
+        let fast = convert(&json!({"data":[{"id":"claude-opus-5-5-fast","supported_endpoints":["/messages"]}]}), None, Some(&catalog), "commandcode");
+        assert_eq!(fast["claude-opus-5-5-fast"]["variants"]["high"]["reasoningEffort"], "high");
+        let flash = convert(&json!({"data":[
+            {"id":"deepseek/deepseek-v4-flash","context_length":1_000_000,"architecture":{"input_modalities":["text","image"]},"top_provider":{"max_completion_tokens":393216}},
+            {"id":"deepseek/deepseek-v4-flash-fast","context_length":1_000_000}
+        ]}), None, None, "commandcode");
+        assert_eq!(flash["deepseek/deepseek-v4-flash-fast"]["modalities"], flash["deepseek/deepseek-v4-flash"]["modalities"]);
+        assert_eq!(flash["deepseek/deepseek-v4-flash-fast"]["limit"]["output"], 393216);
+        assert_eq!(models["gpt-6-astra"]["api"], "openai-responses");
+        assert!(!models.contains_key("gpt-6.1-sol"));
+        assert_eq!(models["claude-opus-5-5"]["options"]["thinkingFormat"], "anthropic");
+        assert_eq!(models["claude-opus-5-5"]["options"]["reasoningEffort"], "medium");
+        assert_eq!(models["claude-opus-5-5"]["options"]["supportsThinkingToggle"], false);
+        assert!(models["claude-opus-4-5"].pointer("/options/thinkingFormat").is_none());
+        let imported = convert_local(json!({"api":"anthropic-messages","options":{"baseURL":"https://proxy.example"},
+            "models":{"claude-opus-5-5":{"options":{"thinkingFormat":"custom"}}}}), "claude-opus-5-5", &Value::Null, Some(&catalog)).unwrap();
+        assert_eq!(imported["provider"]["models"]["claude-opus-5-5"]["options"]["thinkingFormat"], "custom");
+        assert_eq!(imported["model"], "claude-opus-5-5/variant/medium");
+    }
+}

@@ -1,0 +1,90 @@
+import { createStore } from "solid-js";
+
+export type WorkspaceMode = "files" | "artifacts" | "git" | "browser" | "context" | "memory";
+export const defaultWorkspaceLayout = {
+  open: false,
+  widthRatio: null as number | null,
+  minimap: true,
+  softWrap: true,
+  mode: "files" as WorkspaceMode,
+};
+const key = "fd:workspaceLayout";
+const isMode = (value: unknown): value is WorkspaceMode =>
+  value === "files" ||
+  value === "artifacts" ||
+  value === "git" ||
+  value === "browser" ||
+  value === "context" ||
+  value === "memory";
+
+function validated(value: Partial<typeof defaultWorkspaceLayout>): typeof defaultWorkspaceLayout {
+  return {
+    open: value.open === true,
+    widthRatio:
+      typeof value.widthRatio === "number" &&
+      Number.isFinite(value.widthRatio) &&
+      value.widthRatio > 0 &&
+      value.widthRatio <= 0.7
+        ? value.widthRatio
+        : null,
+    minimap: value.minimap !== false,
+    softWrap: value.softWrap !== false,
+    mode: isMode(value.mode) ? value.mode : "files",
+  };
+}
+
+let initial = defaultWorkspaceLayout;
+try {
+  // 开合按会话记（syncWorkspaceOpen），不跨会话或重启保存；其余是全局偏好。
+  initial = { ...validated(JSON.parse(localStorage.getItem(key) ?? "null") ?? {}), open: false };
+} catch {
+  /* 存储不可用或损坏时使用默认布局。 */
+}
+
+export const [workspaceLayout, updateWorkspaceLayout] = createStore(initial);
+
+export function setWorkspaceLayout(patch: Partial<typeof defaultWorkspaceLayout>) {
+  updateWorkspaceLayout((draft) => {
+    const next = validated({ ...draft, ...patch });
+    Object.assign(draft, next);
+    try {
+      localStorage.setItem(key, JSON.stringify({ ...next, open: false }));
+    } catch {
+      /* 本次窗口内仍然生效。 */
+    }
+  });
+}
+
+/** 侧栏开合按会话记：一个会话打开不代表别的会话也打开；首页没有侧栏，切过去只保存不恢复。 */
+const opens = new Map<string, boolean>();
+const pendingBrowsers = new Set<string>();
+let shownThread: string | null = null;
+
+export function syncWorkspaceOpen(threadId: string | null) {
+  if (threadId === shownThread) return;
+  if (shownThread) {
+    if (opens.size > 64) opens.clear();
+    opens.set(shownThread, workspaceLayout.open);
+  }
+  shownThread = threadId;
+  if (threadId) {
+    const browser = pendingBrowsers.delete(threadId);
+    setWorkspaceLayout({
+      open: browser || opens.get(threadId) === true,
+      ...(browser ? { mode: "browser" } : {}),
+    });
+  }
+}
+
+export function openWorkspaceBrowser(threadId: string, currentId: string | null) {
+  syncWorkspaceOpen(currentId);
+  if (threadId === currentId) setWorkspaceLayout({ open: true, mode: "browser" });
+  else {
+    if (pendingBrowsers.size >= 64) pendingBrowsers.clear();
+    pendingBrowsers.add(threadId);
+  }
+}
+
+export function clearPendingWorkspaceBrowsers() {
+  pendingBrowsers.clear();
+}

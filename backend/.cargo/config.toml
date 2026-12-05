@@ -1,0 +1,15 @@
+# Target-scoped Win7 compatibility flags.
+# IMPORTANT: Do NOT set getrandom_backend="windows_legacy" globally in RUSTFLAGS —
+# getrandom triggers a compile_error! on non-Windows targets if set globally.
+
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "--cfg", "getrandom_backend=\"windows_legacy\"",
+    "--cfg", "windows_slim_errors",
+]
+
+[target.x86_64-pc-windows-gnu]
+rustflags = [
+    "--cfg", "getrandom_backend=\"windows_legacy\"",
+    "--cfg", "windows_slim_errors",
+]

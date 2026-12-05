@@ -1,0 +1,28 @@
+# Build artifacts
+/backend/target/
+/frontend/dist/
+/frontend/node_modules/
+/release/
+/tmp/
+*.log
+
+# Local Cargo mirror override (keep CI using crates.io)
+/backend/.cargo/config.local.toml
+
+# Local Win7 toolchain caches (downloaded in CI or local tests)
+/third_party/
+/tools/
+YY-Thunks*
+VC-LTL*
+supermium*
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

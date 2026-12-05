@@ -1,0 +1,30 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "jsx": "preserve",
+    "jsxImportSource": "@solidjs/web",
+    "strict": true,
+    "noUnusedLocals": false,
+    "noUnusedParameters": false,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "allowSyntheticDefaultImports": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "types": ["vite/client"],
+    "paths": {
+      "@tauri-apps/api/core": ["./src/platform-web/core.ts"],
+      "@tauri-apps/api/event": ["./src/platform-web/event.ts"],
+      "@tauri-apps/api/window": ["./src/platform-web/window.ts"],
+      "@tauri-apps/api/webview": ["./src/platform-web/webview.ts"],
+      "@tauri-apps/api/app": ["./src/platform-web/app.ts"],
+      "@tauri-apps/plugin-dialog": ["./src/platform-web/dialog.ts"]
+    }
+  },
+  "include": ["src"]
+}

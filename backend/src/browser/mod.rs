@@ -1,0 +1,368 @@
+//! Unified next-gen browser automation subsystem (Nova Lite / Win7 + Supermium edition):
+//! - Top-Layer animated virtual mouse cursor & pointer-driven interaction (`page_runtime.js`)
+//! - Direct native CDP WebSocket + Page.startScreencast for Headless Supermium/Chrome (`cdp_direct.rs`)
+//! - Persistent local WebSocket + compound macro commands for Real Supermium/Chrome (`ext_ws.rs`)
+//! - Fast JPEG + Rust-side crisp Set-of-Mark (`[1][2]`) annotation (`annotate.rs`)
+//! - Compact 6-tool model interface (`tools.rs`) & unified engine (`engine.rs`)
+pub(crate) mod annotate;
+pub(crate) mod cdp_direct;
+pub(crate) mod engine;
+pub(crate) mod ext_ws;
+pub(crate) mod protocol;
+pub(crate) mod tools;
+
+use crate::host::CoreHost;
+use serde_json::{json, Value};
+use std::{
+    collections::HashSet,
+    path::Path,
+    process::Command,
+    sync::{atomic::AtomicBool, Arc},
+};
+
+pub fn init(host: &CoreHost) {
+    engine::init(host);
+}
+
+pub fn apply_headless(host: &CoreHost, enabled: bool) {
+    ext_ws::set_prefer_headless(host, enabled);
+    if !enabled {
+        cdp_direct::stop_headless(host);
+    }
+}
+
+pub fn stop_headless(host: &CoreHost) {
+    cdp_direct::stop_headless(host);
+}
+
+/// Push the latest `CoreHost::ui_origin()` into all connected Chrome extensions' `ignoreOrigins`.
+/// Call this right after `host.set_ui_origin(...)` so extensions connected before HTTP startup
+/// also ignore Nova Lite's own UI shell origin.
+pub fn sync_ui_origin(host: &CoreHost) {
+    ext_ws::sync_ui_origin(host);
+}
+
+#[allow(unused_imports)]
+pub(crate) use cdp_direct::prewarm_headless;
+#[allow(unused_imports)]
+pub(crate) use cdp_direct::require_headed;
+#[allow(unused_imports)]
+pub(crate) use ext_ws::EV_EXT_STATUS;
+pub use ext_ws::{find_chrome, launch_controlled_browser};
+
+pub fn bind_thread(host: &CoreHost, thread_id: &str, owner: &str) {
+    cdp_direct::bind_thread(host, thread_id, owner);
+}
+
+pub fn release_thread(host: &CoreHost, thread_id: &str) {
+    cdp_direct::release_thread(host, thread_id);
+    engine::release_thread(host, thread_id);
+}
+
+pub fn tool_owner(root: &Path, owner: &str) -> Result<String, String> {
+    engine::tool_owner(root, owner)
+}
+
+pub fn is_headless_for(owner: &str) -> bool {
+    engine::is_headless_for(owner)
+}
+
+pub async fn execute_tool(
+    root: &Path,
+    name: &str,
+    args: &Value,
+    owner: &str,
+) -> Result<Value, String> {
+    execute_tool_cancellable(root, name, args, owner, None).await
+}
+
+pub async fn execute_tool_cancellable(
+    root: &Path,
+    name: &str,
+    args: &Value,
+    owner: &str,
+    cancelled: Option<Arc<AtomicBool>>,
+) -> Result<Value, String> {
+    engine::execute_tool_cancellable(root, name, args, owner, cancelled).await
+}
+
+/// 查询真实 Supermium / Chrome 扩展 WebSocket 连接、已装版本、无痕权限与关联浏览器列表（即使开启无头模式也可用）。
+/// 合并升级检测与状态采集为单次每客户端 RPC，避免重复 3x `status` 往返。
+pub(crate) async fn extension_status_summary(host: &CoreHost) -> Value {
+    let _ = ext_ws::ensure_listening(host).await;
+    collect_extension_status_summary(host).await
+}
+
+/// 在 WS 已监听时采集完整扩展状态并广播 `browser:ext-status`（避免与 `ensure_listening` 形成异步递归周期）。
+pub(crate) async fn collect_extension_status_summary(host: &CoreHost) -> Value {
+    let (upgraded, raw_statuses) = ext_ws::upgrade_and_collect_statuses(host).await;
+    let bundled_version = ext_ws::bundled_version();
+    let connected = ext_ws::is_connected(host);
+    let primary_id = ext_ws::primary_client_id(host);
+    let primary_status = primary_id
+        .as_deref()
+        .and_then(|pid| raw_statuses.iter().find(|s| s["clientId"].as_str() == Some(pid)))
+        .or_else(|| raw_statuses.first());
+    let installed_version = primary_status
+        .and_then(|s| s["version"].as_str().map(String::from));
+    let incognito_allowed = primary_status.map(|s| s["incognitoAllowed"] == true);
+    let extensions: Vec<Value> = raw_statuses
+        .into_iter()
+        .map(|mut e| {
+            if let Some(obj) = e.as_object_mut() {
+                obj.remove("clientId");
+            }
+            e["outdated"] = json!(ext_ws::version_is_older(
+                e["version"].as_str(),
+                bundled_version.as_deref()
+            ));
+            e
+        })
+        .collect();
+    let outdated = connected
+        && (ext_ws::version_is_older(installed_version.as_deref(), bundled_version.as_deref())
+            || extensions.iter().any(|e| e["outdated"] == true));
+    let summary = json!({
+        "connected": connected,
+        "incognitoAllowed": incognito_allowed,
+        "version": installed_version,
+        "installedVersion": installed_version,
+        "bundledVersion": bundled_version,
+        "outdated": outdated,
+        "upgraded": upgraded,
+        "extensions": extensions,
+        "headlessPreferred": ext_ws::prefers_headless(host),
+        "extensionId": ext_ws::EXTENSION_ID,
+    });
+    ext_ws::emit_rich_status(host, &summary);
+    summary
+}
+
+/// Detect Supermium/Chrome binary, extension WebSocket connection, version & incognito permission,
+/// and release bundled extension files to disk.
+pub async fn chrome_dependency_status(
+    host: &CoreHost,
+    quick: Option<bool>,
+) -> Result<Value, String> {
+    let dir = ext_ws::release_extension(host)?;
+    let bundled_version = ext_ws::bundled_version();
+    if quick == Some(true) {
+        return Ok(json!({
+            "chromePath": ext_ws::find_chrome().map(|p| p.to_string_lossy().to_string()),
+            "bundledVersion": bundled_version,
+            "extensionDir": dir.to_string_lossy(),
+            "extensionId": ext_ws::EXTENSION_ID,
+        }));
+    }
+    let mut out = extension_status_summary(host).await;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert(
+            "chromePath".into(),
+            json!(ext_ws::find_chrome().map(|p| p.to_string_lossy().to_string())),
+        );
+        obj.insert("extensionDir".into(), json!(dir.to_string_lossy()));
+    }
+    Ok(out)
+}
+
+pub async fn chrome_browser_ui(
+    host: &CoreHost,
+    operation: String,
+    args: Value,
+) -> Result<Value, String> {
+    if operation == "launch" {
+        return ext_ws::launch_controlled_browser(host, args["url"].as_str());
+    }
+    if matches!(operation.as_str(), "connect" | "status") {
+        let port = ext_ws::ensure_listening(host).await?;
+        let mut browsers = ext_ws::live_browsers(host);
+        let headless_connected = cdp_direct::current_client(host).is_some();
+        if headless_connected {
+            browsers.push("Supermium / Chrome (无头)".into());
+        }
+        return Ok(json!({
+            "connected": ext_ws::is_connected(host) || headless_connected,
+            "browser": ext_ws::primary_browser(host),
+            "browsers": browsers,
+            "origin": format!("http://127.0.0.1:{port}"),
+            "extensionId": ext_ws::EXTENSION_ID,
+            "headlessPreferred": ext_ws::prefers_headless(host),
+            "headlessConnected": headless_connected,
+        }));
+    }
+    let state = host.state();
+    let id = state
+        .active_thread
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or("请先打开会话")?;
+    let root = state
+        .store
+        .lock()
+        .unwrap()
+        .get(&id)
+        .map(|t| std::path::PathBuf::from(&t.cwd))
+        .ok_or("会话不存在")?;
+    let (tool_name, tool_args) = match operation.as_str() {
+        "tabs" => ("browser_tabs", json!({"action": "list"})),
+        "open" => ("browser_tabs", json!({"action": "open", "url": args["url"]})),
+        "view" | "inspect" => ("browser_view", args),
+        _ => (operation.as_str(), args),
+    };
+    engine::execute_tool(&root, tool_name, &tool_args, &format!("ui:{id}")).await
+}
+
+/// Sidebar Headless Browser view: returns this session's tabs + ensures smooth real-time
+/// Page.startScreencast pushing live frames (showing the animated virtual cursor!).
+pub async fn headless_browser_view(
+    host: &CoreHost,
+    thread_id: Option<String>,
+    tab_tag: Option<String>,
+) -> Result<Value, String> {
+    if !ext_ws::prefers_headless(host) {
+        return Ok(json!({ "enabled": false }));
+    }
+    let Some(client) = cdp_direct::current_client(host) else {
+        return Ok(json!({ "enabled": true, "running": false }));
+    };
+    cdp_direct::touch(host);
+    let all = client.list_tabs();
+    let live: HashSet<String> = all.iter().map(|t| t.tag.clone()).collect();
+    cdp_direct::prune_dead_tabs(host, &live);
+
+    let owned = thread_id.as_deref().map(|id| cdp_direct::session_tags(host, id));
+    let mut list: Vec<Value> = all
+        .into_iter()
+        .filter(|t| owned.as_ref().is_none_or(|set| set.contains(&t.tag)))
+        .map(|t| {
+            json!({
+                "tag": t.tag,
+                "title": t.title,
+                "url": t.url,
+                "active": t.active,
+                "loading": t.loading,
+            })
+        })
+        .collect();
+
+    let mut chosen = tab_tag.filter(|tag| list.iter().any(|t| t["tag"] == *tag));
+    if chosen.is_none() {
+        chosen = list
+            .iter()
+            .find(|t| t["active"] == true)
+            .and_then(|t| t["tag"].as_str().map(str::to_string))
+            .or_else(|| list.first().and_then(|t| t["tag"].as_str().map(str::to_string)));
+    }
+    let Some(tag) = chosen else {
+        return Ok(json!({
+            "enabled": true,
+            "running": true,
+            "connected": true,
+            "tabs": list,
+            "tabTag": Value::Null,
+            "notice": cdp_direct::notice(host),
+        }));
+    };
+    // Highlight chosen tab in list
+    for item in &mut list {
+        item["active"] = json!(item["tag"] == tag);
+    }
+    let current = list
+        .iter()
+        .find(|t| t["tag"] == tag)
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    let (image, image_error) = match client.ensure_screencast(&tag, thread_id).await {
+        Ok(Some(b64)) => (Some(format!("data:image/jpeg;base64,{b64}")), Value::Null),
+        Ok(None) => (None, Value::Null),
+        Err(err) => (None, json!(err)),
+    };
+
+    Ok(json!({
+        "enabled": true,
+        "running": true,
+        "connected": true,
+        "tabs": list,
+        "tabTag": tag,
+        "title": current["title"],
+        "url": current["url"],
+        "loading": current["loading"],
+        "image": image,
+        "imageError": image_error,
+        "notice": cdp_direct::notice(host),
+    }))
+}
+
+/// Open the current headless tab in Real Supermium/Chrome, syncing cookies + localStorage back!
+pub async fn headless_browser_open(
+    host: &CoreHost,
+    tab_tag: String,
+) -> Result<Value, String> {
+    let client = cdp_direct::current_client(host).ok_or("无头浏览器未启动")?;
+    let tab = client
+        .list_tabs()
+        .into_iter()
+        .find(|t| t.tag == tab_tag)
+        .ok_or("标签已关闭，请刷新面板")?;
+    let url = tab.url;
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("只能在真实浏览器打开 HTTP(S) 页面".into());
+    }
+    let mut warnings = Vec::new();
+    let cookies = client.export_cookies().await.unwrap_or_else(|e| {
+        warnings.push(format!("读取无头 cookie 失败：{e}"));
+        Vec::new()
+    });
+    let storage = client.export_storage(&tab_tag).await.unwrap_or_else(|e| {
+        warnings.push(format!("读取无头 localStorage 失败：{e}"));
+        Vec::new()
+    });
+    if !ext_ws::is_connected(host) {
+        let chrome = ext_ws::find_chrome().ok_or("未找到 Supermium 或 Google Chrome")?;
+        let mut cmd = Command::new(chrome);
+        // Never reuse Nova UI's isolated ui-profile when launching a fallback browser window.
+        let controlled_profile = host.data_dir().join("chrome-profile");
+        if controlled_profile.is_dir() {
+            cmd.arg(format!("--user-data-dir={}", controlled_profile.display()));
+        }
+        cmd.arg(&url)
+            .spawn()
+            .map_err(|e| format!("打开真实浏览器失败：{e}"))?;
+        warnings.push("真实浏览器未连接 Nova 扩展：只打开页面，未回写无头登录态".into());
+        return Ok(json!({
+            "opened": true,
+            "browser": "system",
+            "cookies": 0,
+            "localStorage": 0,
+            "warnings": warnings,
+        }));
+    }
+    if cookies.is_empty() && storage.is_empty() {
+        warnings.push("无头浏览器当前没有登录态可回写".into());
+    }
+    let imported = ext_ws::import_cookies(host, &cookies).await.unwrap_or_else(|e| {
+        warnings.push(format!("回写 cookie 失败：{e}"));
+        0
+    });
+    let opened = ext_ws::request(host, "open", json!({ "url": url, "focus": true })).await?;
+    let real_tag = opened["tabTag"].as_str().map(str::to_string);
+    let mut restored = 0usize;
+    if let Some(ref rt) = real_tag {
+        if !storage.is_empty() {
+            match ext_ws::request(host, "apply_storage", json!({ "tabTag": rt, "pairs": storage })).await {
+                Ok(r) => restored = r["count"].as_u64().unwrap_or(0) as usize,
+                Err(e) => warnings.push(format!("回写 localStorage 失败：{e}")),
+            }
+        }
+    }
+    Ok(json!({
+        "opened": real_tag.is_some(),
+        "browser": "chrome",
+        "tabTag": real_tag,
+        "cookies": imported,
+        "localStorage": restored,
+        "warnings": warnings,
+    }))
+}

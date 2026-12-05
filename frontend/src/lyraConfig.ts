@@ -1,0 +1,378 @@
+// 图形化编辑 ~/.nova/alkaid/config.jsonc。只接管界面上的字段，其余键（npm、variants、
+// modalities.output 等）经 raw 原样写回；options 中除 baseURL/apiKey/headers 外
+// 的键都作为「自定义字段」展示（采样参数、厂商字段等），由后端透传或消费。
+// Lyra 跟随系统代理：旧配置里的 options.proxy 不展示，保存时丢弃。
+
+export type Kv = { key: string; value: string };
+export type ContextRuleDraft = { keyword: string; context: string };
+export type ModelDraft = {
+  id: string;
+  name: string;
+  reasoning: boolean;
+  image: boolean;
+  context: string;
+  output: string;
+  headers: Kv[];
+  fields: Kv[];
+  raw: Record<string, any>;
+};
+export type ProviderDraft = {
+  id: string;
+  /** 自适应预设（见后端 lyra/presets.rs），为空表示手动配置。 */
+  preset: string;
+  name: string;
+  api: string;
+  baseURL: string;
+  apiKey: string;
+  /** 绕过系统代理直连并自动优选就近边缘 IP；缺省关闭。 */
+  autoRoute: boolean;
+  /** 模型关键词过滤（逗号分隔），空表示不过滤。 */
+  modelFilter: string;
+  contextRules: ContextRuleDraft[];
+  headers: Kv[];
+  fields: Kv[];
+  models: ModelDraft[];
+  raw: Record<string, any>;
+};
+
+export const APIS = ["openai-completions", "openai-responses", "anthropic-messages"];
+/** 后端 lyra/presets.rs 的自适应预设：只填 Key 即自动拉取模型列表；baseURL 为空表示需自填。 */
+export type Preset = { id: string; name: string; baseURL: string; local?: boolean };
+export const isLocalPreset = (id: string) => id === "local-codex" || id === "local-claude-code" || id === "server-support" || id === "devin" || id === "codebuddy";
+const OPTION_KEYS = ["baseURL", "baseUrl", "apiKey", "autoRoute", "proxy", "headers"];
+
+export const isObject = (v: unknown): v is Record<string, any> =>
+  !!v && typeof v === "object" && !Array.isArray(v);
+const showValue = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v));
+/** 字段值按 JSON 解析（数字、布尔、对象），失败则作为字符串。 */
+const parseValue = (text: string): unknown => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+};
+const toKv = (obj: unknown): Kv[] =>
+  isObject(obj) ? Object.entries(obj).map(([key, value]) => ({ key, value: showValue(value) })) : [];
+const fieldsOf = (options: Record<string, any>, skip: string[]): Kv[] =>
+  toKv(Object.fromEntries(Object.entries(options).filter(([key]) => !skip.includes(key))));
+const fromKv = (rows: Kv[], header: boolean) => {
+  const out: Record<string, unknown> = {};
+  for (const row of rows) {
+    const key = row.key.trim();
+    // 请求头保持字符串；字面量 null 表示删除继承的同名头。
+    if (key) out[key] = header ? (row.value.trim() === "null" ? null : row.value) : parseValue(row.value);
+  }
+  return out;
+};
+/** 关键词以逗号/分号/换行分隔，不分大小写，任一命中即保留。 */
+export const splitFilter = (text: string) => text.split(/[,，;；\n]/).map((s) => s.trim()).filter(Boolean);
+export const passesFilter = (p: { modelFilter: string }, id: string, name?: string) => {
+  const words = splitFilter(p.modelFilter).map((w) => w.toLowerCase());
+  return !words.length || words.some((w) => id.toLowerCase().includes(w) || (name ?? "").toLowerCase().includes(w));
+};
+export const hasVariants = (raw: Record<string, any>) =>
+  isObject(raw.variants) && Object.keys(raw.variants).length > 0;
+
+export function parseContextTokens(text: string): number | null {
+  const match = /^(\d+)(k)?$/i.exec(text.trim());
+  const tokens = match ? Number(match[1]) * (match[2] ? 1000 : 1) : NaN;
+  return Number.isSafeInteger(tokens) && tokens > 0 ? tokens : null;
+}
+
+function serializeContextRules(rules: ContextRuleDraft[]) {
+  return rules.map((rule, index) => {
+    const keyword = rule.keyword.trim();
+    if (!keyword) throw new Error(`上下文规则 ${index + 1} 的关键词不能为空`);
+    const context = parseContextTokens(rule.context);
+    if (context === null) throw new Error(`上下文规则 ${index + 1} 请输入正整数或 k 单位，如 100000 / 100k`);
+    return { keyword, context };
+  });
+}
+
+export function contextPreview(p: ProviderDraft, id: string, name?: string, catalogContext = 200_000): string {
+  const manual = p.models.find((m) => m.id.trim() === id);
+  const explicit = Number(manual?.context);
+  const format = (tokens: number) => `${tokens % 1000 === 0 ? `${tokens / 1000}k` : tokens.toLocaleString()} tokens`;
+  if (Number.isFinite(explicit) && explicit > 0) return `${format(Math.floor(explicit))}（手动设置）`;
+  // 普通预设的手填模型整体覆盖目录；本地预设按字段合并。
+  const inheritsCatalog = !manual || isLocalPreset(p.preset);
+  const modelName = manual?.name.trim() || (inheritsCatalog ? name : "") || id;
+  const rule = p.contextRules.find(({ keyword }) => {
+    const word = keyword.trim().toLowerCase();
+    return word && (id.toLowerCase().includes(word) || modelName.toLowerCase().includes(word));
+  });
+  if (rule) {
+    const context = parseContextTokens(rule.context);
+    return context === null ? "上下文规则值无效" : `${format(context)}（规则：${rule.keyword.trim()}）`;
+  }
+  return `${format(inheritsCatalog ? catalogContext : 200_000)}（模型目录／默认）`;
+}
+
+export function modelDraft(id: string, raw: Record<string, any>): ModelDraft {
+  const options = isObject(raw.options) ? raw.options : {};
+  return {
+    id,
+    name: raw.name ?? "",
+    reasoning: typeof raw.reasoning === "boolean" ? raw.reasoning : hasVariants(raw),
+    image: Array.isArray(raw.modalities?.input) && raw.modalities.input.includes("image"),
+    context: raw.limit?.context?.toString() ?? "",
+    output: raw.limit?.output?.toString() ?? "",
+    headers: toKv(options.headers),
+    fields: fieldsOf(options, ["headers"]),
+    raw,
+  };
+}
+
+export function providerDraft(id: string, raw: Record<string, any>): ProviderDraft {
+  const options = isObject(raw.options) ? raw.options : {};
+  if (raw.contextRules !== undefined && !Array.isArray(raw.contextRules)) throw new Error(`Provider ${id} 的 contextRules 必须是数组`);
+  const contextRules = (raw.contextRules ?? []).map((rule: unknown, index: number) => {
+    if (!isObject(rule) || typeof rule.keyword !== "string" || typeof rule.context !== "number" || Object.keys(rule).some((key) => !["keyword", "context"].includes(key))) {
+      throw new Error(`Provider ${id} 的上下文规则 ${index + 1} 须只包含 keyword 字符串和 context 数字`);
+    }
+    return { keyword: rule.keyword, context: String(rule.context) };
+  });
+  // 旧导入项接入统一预设，保留 ID、已选模型和用户覆盖项。
+  const legacy = !raw.preset && ["local-codex", "local-claude-code"].find((prefix) =>
+    (id === prefix || new RegExp(`^${prefix}-[0-9]+$`).test(id)) &&
+    raw.name === (prefix === "local-codex" ? "本地 Codex" : "本地 Claude Code"));
+  return {
+    id,
+    preset: raw.preset === "workbuddy" ? "codebuddy" : typeof raw.preset === "string" ? raw.preset : legacy || "",
+    name: raw.name ?? "",
+    api: raw.api ?? "",
+    baseURL: options.baseURL ?? options.baseUrl ?? "",
+    apiKey: options.apiKey ?? "",
+    autoRoute: options.autoRoute === true,
+    modelFilter: Array.isArray(raw.modelFilter) ? raw.modelFilter.join(", ") : "",
+    contextRules,
+    headers: toKv(options.headers),
+    fields: fieldsOf(options, raw.preset === "codebuddy" || raw.preset === "workbuddy" ? [...OPTION_KEYS, "codebuddySource"] : OPTION_KEYS),
+    models: Object.entries(isObject(raw.models) ? raw.models : {}).map(([mid, m]) =>
+      modelDraft(mid, isObject(m) ? m : {}),
+    ),
+    raw,
+  };
+}
+
+function setOrDelete(target: Record<string, any>, key: string, value: unknown) {
+  if (value === "" || value === undefined || (isObject(value) && !Object.keys(value).length)) delete target[key];
+  else target[key] = value;
+}
+
+function serializeModel(m: ModelDraft) {
+  const out: Record<string, any> = { ...m.raw };
+  setOrDelete(out, "name", m.name.trim());
+  // 与后端一致：未显式声明时，有 variants 即视为支持思考；仅与默认不同才写出。
+  if (m.reasoning === hasVariants(m.raw)) delete out.reasoning;
+  else out.reasoning = m.reasoning;
+  if (m.image || isObject(m.raw.modalities)) {
+    out.modalities = { ...m.raw.modalities, input: m.image ? ["text", "image"] : ["text"] };
+  }
+  const limit: Record<string, any> = { ...m.raw.limit };
+  for (const key of ["context", "output"] as const) {
+    const n = Number(m[key]);
+    if (m[key].trim() && Number.isFinite(n) && n > 0) limit[key] = Math.floor(n);
+    else delete limit[key];
+  }
+  setOrDelete(out, "limit", limit);
+  setOrDelete(out, "options", { ...fromKv(m.fields, false), ...withHeaders(m.headers) });
+  return out;
+}
+
+const withHeaders = (rows: Kv[]) => {
+  const headers = fromKv(rows, true);
+  return Object.keys(headers).length ? { headers } : {};
+};
+
+export function serializeProvider(p: ProviderDraft) {
+  const out: Record<string, any> = { ...p.raw };
+  setOrDelete(out, "preset", p.preset);
+  setOrDelete(out, "name", p.name.trim());
+  setOrDelete(out, "api", p.api);
+  setOrDelete(out, "modelFilter", splitFilter(p.modelFilter).length ? splitFilter(p.modelFilter) : "");
+  setOrDelete(out, "contextRules", p.contextRules.length ? serializeContextRules(p.contextRules) : "");
+  const options: Record<string, any> = { ...fromKv(p.fields, false), baseURL: p.baseURL.trim() };
+  // 预设的 Base URL 留空即用默认值，不写空串。
+  if (p.preset) setOrDelete(options, "baseURL", options.baseURL);
+  setOrDelete(options, "apiKey", isLocalPreset(p.preset) ? "" : p.apiKey.trim());
+  // 关闭时写 false（开过的 provider 不能残留 true）；从未开过的不写，避免给所有配置添噪声。
+  if (p.autoRoute || (isObject(p.raw.options) && Object.hasOwn(p.raw.options, "autoRoute"))) options.autoRoute = p.autoRoute;
+  else delete options.autoRoute;
+  out.options = { ...options, ...withHeaders(p.headers) };
+  const models = Object.fromEntries(p.models.map((m) => [m.id.trim(), serializeModel(m)]));
+  // 预设的模型自动拉取，手写模型只用于补充/覆盖，没有就不写。
+  if (p.preset) setOrDelete(out, "models", models);
+  else out.models = models;
+  return out;
+}
+
+export function validate(providers: ProviderDraft[], presets: Preset[]): string | null {
+  const ids = new Set<string>();
+  for (const p of providers) {
+    const id = p.id.trim();
+    if (!id || id.includes("/")) return "Provider ID 不能为空且不能包含 /";
+    if (ids.has(id)) return `Provider ID 重复：${id}`;
+    ids.add(id);
+    const preset = presets.find((x) => x.id === p.preset);
+    if (!p.baseURL.trim() && !preset?.baseURL && !preset?.local) return `Provider ${id} 缺少 Base URL`;
+    if (!p.api && !p.raw.npm && !preset) return `Provider ${id} 需要选择协议`;
+    try { serializeContextRules(p.contextRules); } catch (e) { return `Provider ${id}：${(e as Error).message}`; }
+    const models = new Set<string>();
+    for (const m of p.models) {
+      const mid = m.id.trim();
+      if (!mid) return `Provider ${id} 存在空的模型 ID`;
+      if (models.has(mid)) return `Provider ${id} 模型 ID 重复：${mid}`;
+      models.add(mid);
+    }
+  }
+  return null;
+}
+
+/** MCP 是用户信任的程序/服务；不从服务端 annotations 推断只读授权。 */
+export function parseMcpServers(text: string): Record<string, any> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error("MCP：请输入有效 JSON（不支持注释）；用 {} 清空服务器。");
+  }
+  if (!isObject(parsed)) throw new Error("MCP：mcpServers 必须是服务器名称到配置的 JSON 对象，不能是数组或 null。");
+  // 允许整段粘贴别处配置：顶层只有 mcpServers 包装时取内部。
+  const namedMcpServers = isObject(parsed.mcpServers) && (typeof parsed.mcpServers.command === "string" || typeof parsed.mcpServers.url === "string");
+  const servers = Object.keys(parsed).length === 1 && isObject(parsed.mcpServers) && !namedMcpServers ? parsed.mcpServers : parsed;
+  if (Object.keys(servers).length > 64) throw new Error("MCP：最多配置 64 个服务器（包括禁用项）。");
+  // 与 lyra/mcp/configuration.rs 一致（后端为准），长度按 UTF-8 字节计，不展开凭据。
+  const encoder = new TextEncoder();
+  const validText = (value: unknown, max: number): value is string =>
+    typeof value === "string" && encoder.encode(value).length <= max && !value.includes("\0");
+  const keys = ["enabled", "disabled", "command", "args", "env", "cwd", "url", "headers", "startup_timeout_ms", "request_timeout_ms", "readOnlyTools"];
+  for (const [name, server] of Object.entries(servers)) {
+    const fail = (message: string): never => { throw new Error(`MCP「${name}」：${message}`); };
+    if (!name.trim()) fail("服务器名称不能为空。");
+    if (!validText(name, 128) || /[\x00-\x1f\x7f-\x9f]/.test(name)) fail("服务器名称不能超过 128 字节或包含控制字符。");
+    if (!isObject(server)) fail("服务器配置必须是对象。");
+    if (keys.some((key) => server[key] === null)) fail("已支持的字段值不能为 null；不需要的字段请删除。");
+    for (const key of ["enabled", "disabled"]) {
+      if (server[key] !== undefined && typeof server[key] !== "boolean") fail(`${key} 必须是 true 或 false。`);
+    }
+    if (server.readOnlyTools !== undefined && (!Array.isArray(server.readOnlyTools) || server.readOnlyTools.some((tool: unknown) => !validText(tool, 128) || !tool.trim() || /[\x00-\x1f\x7f-\x9f]/.test(tool)) || new Set(server.readOnlyTools).size > 64)) {
+      fail("readOnlyTools 最多包含 64 个不同工具名；每项须为 1–128 字节的非空字符串，不含控制字符。省略或 [] 表示不授权只读调用。");
+    }
+    for (const key of ["startup_timeout_ms", "request_timeout_ms"]) {
+      if (server[key] !== undefined && (!Number.isSafeInteger(server[key]) || server[key] < 1 || server[key] > 600_000)) {
+        fail(`${key} 必须是 1–600000 的整数（毫秒）。`);
+      }
+    }
+    const command = Object.hasOwn(server, "command");
+    const url = Object.hasOwn(server, "url");
+    if (command === url) fail("command（stdio）和 url（HTTP）必须且只能填写一个。");
+    const endpoint = command ? "command" : "url";
+    if (typeof server[endpoint] !== "string" || !server[endpoint].trim()) fail(`${endpoint} 必须是非空字符串。`);
+    if (url) {
+      let parsed: URL | null = null;
+      try {
+        parsed = new URL(server.url);
+      } catch {
+        parsed = null;
+      }
+      if (!parsed) fail("url 必须是完整的 http:// 或 https:// 地址，不能含凭据或 # 片段。");
+      else {
+        if (!["http:", "https:"].includes(parsed.protocol) || !parsed.hostname || parsed.username || parsed.password || server.url.includes("#")) {
+          fail("url 必须包含主机，且不能含凭据或片段。");
+        }
+      }
+    }
+    for (const key of command ? ["headers"] : ["args", "env", "cwd"]) {
+      if (Object.hasOwn(server, key)) fail(`${endpoint} 配置不能包含 ${key}，请勿混合 stdio 和 HTTP 字段。`);
+    }
+    if (command && !validText(server.command, 4096)) fail("command 最多 4096 字节，不能含 NUL。");
+    if (server.cwd !== undefined && (typeof server.cwd !== "string" || !/^(\/|[A-Za-z]:[\\/]|\\\\)/.test(server.cwd) || server.cwd.includes("\0"))) fail("cwd 必须是绝对目录路径，不能含 NUL；省略时固定为会话初始目录。");
+    if (server.args !== undefined && (!Array.isArray(server.args) || server.args.length > 128 || server.args.some((arg: unknown) => !validText(arg, 65_536)))) {
+      fail("args 必须是最多 128 项的字符串数组，每项最多 65536 字节且不含 NUL。");
+    }
+    for (const key of ["env", "headers"]) {
+      if (server[key] === undefined) continue;
+      if (!isObject(server[key]) || Object.keys(server[key]).length > 64) fail(`${key} 必须是最多 64 项的字符串值对象。`);
+      const names = new Set<string>();
+      for (const [name, value] of Object.entries(server[key])) {
+        if (!validText(value, 65_536)) fail(`${key} 的值须为字符串，最多 65536 字节且不含 NUL。`);
+        if (key === "env" && (!name || !validText(name, 256) || name.includes("="))) fail("env 名称须为 1–256 字节，不含 = 或 NUL。");
+        if (key === "headers") {
+          const lower = name.toLowerCase();
+          if (!name || /[^!#$%&'*+.^_`|~0-9A-Za-z-]/.test(name)) fail("headers 包含无效的 HTTP 头名称。");
+          if (names.has(lower) || ["host", "content-length", "transfer-encoding", "connection", "content-type", "accept", "mcp-session-id", "mcp-protocol-version"].includes(lower)) {
+            fail("headers 不能覆盖协议保留头，或包含大小写重复的名称。");
+          }
+          names.add(lower);
+        }
+        const unresolved = (value as string).replace(/\{env:([^}]*)(\}|$)/g, (_, name: string, closing: string) => {
+          if (closing !== "}" || !name || name.length > 256 || /[^A-Za-z0-9_]/.test(name)) fail(`${key} 包含无效或未闭合的 {env:NAME} 占位符。`);
+          return "placeholder";
+        });
+        if (!validText(unresolved, 65_536)) fail(`${key} 占位符替换后的值超过 65536 字节。`);
+        if (key === "headers" && /[^\x20-\x7e\t]/.test(unresolved)) fail("headers 的值只能含可见 ASCII 字符、空格或制表符。");
+      }
+    }
+  }
+  return servers;
+}
+
+export type McpServerDraft = { name: string; json: string };
+
+/** Each editor accepts a server object, a single named server, or a mcpServers wrapper. */
+export function parseMcpServer(text: string): { root: Record<string, any>; server: Record<string, any>; name?: string } {
+  let root: unknown;
+  try { root = JSON.parse(text); } catch { throw new Error("请输入有效的 MCP JSON（不支持注释）。"); }
+  if (!isObject(root)) throw new Error("MCP 配置必须是 JSON 对象。");
+  const direct = typeof root.command === "string" || typeof root.url === "string";
+  const wrapped = !direct && isObject(root.mcpServers) && typeof root.mcpServers.command !== "string" && typeof root.mcpServers.url !== "string";
+  const map = wrapped ? root.mcpServers :
+    !direct && Object.keys(root).length === 1 && isObject(Object.values(root)[0]) ? root : null;
+  if (map === null) return { root, server: root };
+  if (!isObject(map) || Object.keys(map).length !== 1) throw new Error("每个 JSON 只能包含一个 MCP 服务器。");
+  const [name, server] = Object.entries(map)[0];
+  if (!isObject(server)) throw new Error("MCP 服务器配置必须是 JSON 对象。");
+  return { root, server, name };
+}
+
+export function mcpServerDrafts(value: unknown): McpServerDraft[] {
+  if (value === undefined) return [];
+  if (!isObject(value)) throw new Error("MCP：mcpServers 必须是 JSON 对象。");
+  return Object.entries(value).map(([name, server]) => ({ name, json: JSON.stringify(server, null, 2) }));
+}
+
+export function mcpServersFromDrafts(rows: McpServerDraft[]): Record<string, any> {
+  const names = new Set<string>();
+  const entries = rows.map((row) => {
+    const parsed = parseMcpServer(row.json);
+    const name = row.name.trim() ? row.name : parsed.name ?? "";
+    if (!name.trim()) throw new Error("MCP 服务器名称不能为空。");
+    if (names.has(name)) throw new Error(`MCP 服务器名称重复：${name}。`);
+    names.add(name);
+    return [name, parsed.server];
+  });
+  return parseMcpServers(JSON.stringify(Object.fromEntries(entries)));
+}
+
+export type LyraDraft = { model: string; providers: ProviderDraft[]; mcpServers: string };
+
+export function draftFromConfig(raw: Record<string, any>): LyraDraft {
+  const providers = isObject(raw.provider) ? raw.provider : {};
+  return {
+    model: typeof raw.model === "string" ? raw.model : "",
+    providers: Object.entries(providers).map(([id, p]) => providerDraft(id, isObject(p) ? p : {})),
+    mcpServers: JSON.stringify(raw.mcpServers === undefined ? {} : raw.mcpServers, null, 2),
+  };
+}
+
+/** raw 为加载时的完整配置，未接管的顶层键原样保留。 */
+export function configFromDraft(raw: Record<string, any>, draft: LyraDraft) {
+  const mcpServers = parseMcpServers(draft.mcpServers);
+  const config: Record<string, any> = { ...raw };
+  if (Object.keys(mcpServers).length || Object.hasOwn(raw, "mcpServers")) config.mcpServers = mcpServers;
+  setOrDelete(config, "model", draft.model);
+  config.provider = Object.fromEntries(draft.providers.map((p) => [p.id.trim(), serializeProvider(p)]));
+  return config;
+}

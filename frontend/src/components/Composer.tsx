@@ -1,0 +1,835 @@
+import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { backgroundTasks } from "../backgroundTasks";
+import { api } from "../ipc";
+import { rememberPromptDraft, takePromptDraft, saveSessionDraft, takeSessionDraft } from "../promptDraft";
+import {
+  promptHistory as globalPromptHistory,
+  rememberPromptHistory,
+  type PromptHistoryItem,
+} from "../promptHistory";
+import {
+  dispatchQueuedPrompt,
+  dispatchingQueueIds,
+  dropQueuedPromptsMatching,
+  enqueuePrompt,
+  failedQueueIds,
+  holdPromptQueue,
+  queueHeldThreadIds,
+  queuedPrompts,
+  type QueuedPrompt,
+  releasePromptQueue,
+  removeQueuedPrompt,
+} from "../promptQueue";
+import { mountSessionShortcuts } from "../sessionShortcuts";
+import { backgroundDeliveryNotice, liveModel } from "../processDisplay";
+import { isPasteFilePathsShortcut, resolveClipboardFilePaths } from "../pasteFilePaths";
+import {
+  cancelTurn,
+  enabledAgentKinds,
+  ensureModelOptions,
+  getOutputRate,
+  modelChoices,
+  pickThreadModel,
+  resolveAvailableModel,
+  refreshSlashCommands,
+  sendPrompt,
+  showToast,
+  STAGE_COMMAND_PATTERN,
+  state,
+} from "../store";
+import { isSupportedAgentKind, type AgentKind } from "../types";
+import { agentLabel } from "../utils";
+import { ConfigSelects, stepModelEffort } from "./ConfigSelects";
+import { fmtDuration, fmtTokens } from "./TurnGroup";
+import { IconChevron, IconFile, IconSend, IconStop, IconUndo } from "./icons";
+import { createImageAttachments, ImageAttachmentStrip } from "./ImageAttachmentStrip";
+import { splitEffort, watchAltWheel } from "../modelEfforts";
+import { createNoteFlow } from "./NoteFlow";
+import { fitSlashMenuHeight } from "./slashMenuLayout";
+import { getSlashSuggestions, type SlashSuggestion } from "./slashSuggestions";
+
+export function Composer() {
+  let draftThreadId = untrack(() => state.currentId);
+  const initialDraft = takeSessionDraft(draftThreadId);
+  const [text, setText] = createSignal(initialDraft?.text ?? "");
+  const [cursor, setCursor] = createSignal(0);
+  const [slashStart, setSlashStart] = createSignal<number | null>(null);
+  const [activeSlashIndex, setActiveSlashIndex] = createSignal(0);
+  const [historyOpen, setHistoryOpen] = createSignal(false);
+  const [activeHistoryIndex, setActiveHistoryIndex] = createSignal(0);
+  let textareaRef: HTMLTextAreaElement | undefined;
+  let slashMenuRef: HTMLDivElement | undefined;
+  let historyMenuRef: HTMLDivElement | undefined;
+  let resizeFrame: number | undefined;
+  let maxInputHeight: number | undefined;
+  let pasteAsPaths = false;
+  let pastePathsSeq = 0;
+
+  const flushInputResize = () => {
+    resizeFrame = undefined;
+    if (!textareaRef) return;
+    textareaRef.style.height = "auto";
+    if (maxInputHeight === undefined) {
+      const value = Number.parseFloat(getComputedStyle(textareaRef).maxHeight);
+      maxInputHeight = Number.isFinite(value) ? value : Number.POSITIVE_INFINITY;
+    }
+    const next = textareaRef.scrollHeight;
+    textareaRef.style.height = Math.min(next, maxInputHeight) + "px";
+  };
+
+  const resizeInput = () => {
+    if (resizeFrame === undefined) resizeFrame = requestAnimationFrame(flushInputResize);
+  };
+
+  createEffect(text, resizeInput);
+
+  const insertShortcutText = (snippet: string, mayFocus: boolean): boolean => {
+    if (!textareaRef) return false;
+    const focused = document.activeElement === textareaRef;
+    // 焦点不在输入框：允许全局触发时先聚焦并追加到末尾；否则忽略（如其它输入框里的无修饰键输入）。
+    if (!focused && !mayFocus) return false;
+    const start = focused ? (textareaRef.selectionStart ?? text().length) : text().length;
+    const end = focused ? (textareaRef.selectionEnd ?? start) : text().length;
+    const next = `${text().slice(0, start)}${snippet}${text().slice(end)}`;
+    const nextCursor = start + snippet.length;
+    setText(next);
+    setCursor(nextCursor);
+    setHistoryOpen(false);
+    queueMicrotask(() => {
+      if (!textareaRef) return;
+      textareaRef.focus();
+      textareaRef.setSelectionRange(nextCursor, nextCursor);
+      updateSlashState(textareaRef, true);
+      resizeInput();
+    });
+    return true;
+  };
+
+  onCleanup(() => {
+    if (resizeFrame !== undefined) cancelAnimationFrame(resizeFrame);
+  });
+
+  const attach = createImageAttachments({ enableFileDrop: true });
+  onSettled(() => { attach.set(initialDraft?.images ?? []); });
+
+  const running = () => !!(state.currentId && state.running[state.currentId]);
+  // 自动模式场景切换只改本轮会话模型、不落线程配置；选择器跟随最近一轮实际使用的模型（含轮次结束后），
+  // 直到用户手动选择或开始新一轮。
+  const [picked, setPicked] = createSignal(false);
+  createEffect(() => [state.currentId, running()], () => { setPicked(false); });
+  const shownModel = () => {
+    const live = picked() ? "" : liveModel(state.items);
+    return !live || state.model === live || state.model.startsWith(`${live}/`) ? state.model : live;
+  };
+  const [runClock, setRunClock] = createSignal(Date.now());
+  // 从会话尾部向前找本轮 user 项作为计时起点。找不到返回 null 的两种情形：
+  // - 尾部已是收尾的 turn（轮次未开始/已结束）；
+  // - 后台运行会话的快照尚未加载完（尾部是工具/思考流，没有 user 项）。
+  // 第二种绝不能回退 Date.now()，否则切到运行中的会话会从 0 重计；
+  // 保持响应式读取 items，快照到达后自动得出真实起点。
+  const runStartTs = createMemo<number | null>(() => {
+    const threadId = state.currentId;
+    if (!threadId || !state.running[threadId]) return null;
+    // 轮中引导（steer）会追加 user 项，但那是同一轮的补充：起点要取最后一条 turn
+    // 之后最早的那条 user，否则每次引导计时都从 0 重来。
+    let start: number | null = null;
+    for (let index = state.items.length - 1; index >= 0; index--) {
+      const item = state.items[index];
+      if (item.type === "turn") break;
+      if (item.type === "user") start = item.ts;
+    }
+    return start;
+  });
+  createEffect(runStartTs, started => {
+    if (started === null) return;
+    setRunClock(Date.now());
+    const timer = window.setInterval(() => setRunClock(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  });
+  const runElapsed = () => {
+    const startedAt = runStartTs();
+    if (startedAt === null) return "0:00";
+    const seconds = Math.max(0, Math.floor((runClock() - startedAt) / 1_000));
+    const hours = Math.floor(seconds / 3_600);
+    const minutes = Math.floor((seconds % 3_600) / 60);
+    const remainder = seconds % 60;
+    return hours > 0
+      ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}`
+      : `${minutes}:${String(remainder).padStart(2, "0")}`;
+  };
+  // 共享采样器定时刷新，停顿时也会归零。
+  const waitingForResults = createMemo(() => {
+    if (!running()) return "";
+    for (let i = state.items.length - 1; i >= 0; i--) {
+      const item = state.items[i];
+      if (item.type === "turn") break;
+      if (item.type === "system" && item.level === "task-wait") return item.text;
+    }
+    return "";
+  });
+  // 后台任务单独浮在输入框上方：会话记录里不再逐行插播「等待/已结束」状态。
+  const background = createMemo(() => (running() ? backgroundTasks(state.items) : []));
+  const [showFinishedTasks, setShowFinishedTasks] = createSignal(false);
+  const [stoppingTasks, setStoppingTasks] = createSignal(new Set<number>());
+  const backgroundRunning = () => background().filter(task => task.running && !stoppingTasks().has(task.id)).length;
+  const backgroundStopping = () => background().filter(task => task.running && stoppingTasks().has(task.id)).length;
+  const backgroundHidden = () => background().length - backgroundRunning();
+  const visibleBackground = createMemo(() => background().filter(task => (task.running && !stoppingTasks().has(task.id)) || showFinishedTasks()));
+  createEffect(() => state.currentId, () => { setShowFinishedTasks(false); setStoppingTasks(new Set<number>()); });
+  // 后台交付可能没有可见的本轮 user 项，此时仍要刷新任务计时。
+  createEffect(() => backgroundRunning() > 0 && runStartTs() === null, active => {
+    if (!active) return;
+    setRunClock(Date.now());
+    const timer = window.setInterval(() => setRunClock(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  });
+  const stopBackgroundTask = async (id: number) => {
+    const threadId = state.currentId;
+    if (!threadId || stoppingTasks().has(id)) return;
+    setStoppingTasks(previous => new Set(previous).add(id));
+    try { await api.cancelBackgroundTask(threadId, id); }
+    catch (error) {
+      setStoppingTasks(previous => { const next = new Set(previous); next.delete(id); return next; });
+      showToast(`停止后台任务失败：${error}`);
+    }
+  };
+  const tokenSpeed = () => getOutputRate(state.currentId);
+  const formatContextTokens = (value: number) =>
+    new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(value);
+  const noteFlow = createNoteFlow(running);
+  const empty = () => !text().trim() && attach.images().length === 0;
+  const providerName = () => agentLabel(state.agentKind);
+  const backendAvailable = () => isSupportedAgentKind(state.agentKind);
+  const simpleMode = () => !!state.settings?.simpleMode;
+  // 仅 Lyra 支持运行中原生注入当前轮（steer）；Antigravity ACP 等后端需等本轮结束后自动发送。
+  const supportsSteer = () => state.agentKind === "lyra";
+  const [stopDialogOpen, setStopDialogOpen] = createSignal(false);
+  const requestStop = () => {
+    if (currentQueuedPrompts().length > 0) holdPromptQueue(state.currentId);
+    void cancelTurn();
+  };
+
+  mountSessionShortcuts({
+    allowedActions: ["insertText"],
+    onInsertText: insertShortcutText,
+  });
+
+  const agentKinds = (): AgentKind[] => (!running() ? enabledAgentKinds() : [state.agentKind]);
+  // 会话页：按住 Alt 滚动滚轮按档调当前模型的思考强度（运行中禁止换模型，与选择器一致）。
+  onSettled(() => watchAltWheel(delta => {
+    const current = state.model || resolveAvailableModel(state.agentKind, "");
+    const next = stepModelEffort(state.agentKind, current, delta);
+    if (!next) return;
+    setPicked(true);
+    void pickThreadModel(state.agentKind, next);
+  }, () => !running() && !simpleMode()));
+  // createMemo 会立即求值，必须在本地模型依赖初始化后创建。
+  const contextUsage = createMemo(() => {
+    const latestTurn = state.items.findLast(item => item.type === "turn" && item.contextTokens != null);
+    const used = state.liveUsage?.contextTokens ?? (latestTurn?.type === "turn" ? latestTurn.contextTokens : null);
+    const model = shownModel().split(" · ")[0];
+    const choices = modelChoices(state.agentKind);
+    const base = splitEffort(model, true)?.[0] ?? model;
+    const choice = choices.find(item => item.value === model || (!model && !!item.value))
+      ?? (model ? choices.find(item => (splitEffort(item.value, true)?.[0] ?? item.value) === base) : undefined);
+    const limit = choice?._meta?.contextWindow;
+    return {
+      used: typeof used === "number" && Number.isFinite(used) && used >= 0 ? used : null,
+      limit: typeof limit === "number" && Number.isFinite(limit) && limit > 0 ? limit : null,
+    };
+  });
+  const cacheUsage = createMemo(() => {
+    let input = 0, read = 0, reported = false;
+    const live = running() && state.liveUsage ? [state.liveUsage] : [];
+    for (const usage of [...state.items.filter(item => item.type === "turn"), ...live]) {
+      const total = usage.inputTokens, cached = usage.cacheReadTokens;
+      if (typeof total !== "number" || !Number.isFinite(total) || total <= 0) continue;
+      if (cached != null && (typeof cached !== "number" || !Number.isFinite(cached) || cached < 0 || cached > total)) continue;
+      input += total;
+      if (cached != null) { read += cached; reported = true; }
+    }
+    if (!reported || !Number.isFinite(input)) return null;
+    return { input, read, rate: (read / input * 100).toFixed(1) };
+  });
+  createEffect(() => state.agentKind, kind => {
+    if (kind) void ensureModelOptions(kind);
+  });
+  const updateSlashState = (el = textareaRef, allowOpen = false) => {
+    if (!el) return;
+    const value = el.value;
+    const pos = el.selectionStart ?? value.length;
+    setCursor(pos);
+    if (slashStart() === null && !allowOpen) {
+      setSlashStart(null);
+      return;
+    }
+    const prefix = value.slice(0, pos);
+    const start = Math.max(prefix.lastIndexOf(" "), prefix.lastIndexOf("\n"), prefix.lastIndexOf("\t")) + 1;
+    const token = prefix.slice(start);
+    setSlashStart(token.startsWith("/") ? start : null);
+  };
+
+  const slashQuery = createMemo(() => {
+    const start = slashStart();
+    if (start === null) return null;
+    return text().slice(start + 1, cursor()).toLowerCase();
+  });
+
+  const slashSuggestions = createMemo(() => {
+    const query = slashQuery();
+    if (query === null) return [];
+    return getSlashSuggestions(state.agentKind, state.slashCommands[state.agentKind], query);
+  });
+
+  createEffect(() => [slashSuggestions().length, activeSlashIndex()] as const, ([count, index]) => {
+    if (index >= count) setActiveSlashIndex(Math.max(0, count - 1));
+  });
+
+  createEffect(() => [globalPromptHistory().length, activeHistoryIndex(), historyOpen()] as const, ([count, index, open]) => {
+    if (index >= count) setActiveHistoryIndex(Math.max(0, count - 1));
+    if (count === 0 && open) setHistoryOpen(false);
+  });
+
+  // 打开已有会话时，把后端保存的用户输入并入全局历史，供新会话页使用。
+  createEffect(
+    () => [state.currentId, state.loadingThread] as const,
+    ([currentId, loadingThread]) => {
+      // 缓存未命中时 currentId 会先于快照切换；等快照提交后只扫描一次，
+      // 不再让每个流式 item 追加都全量遍历越来越长的 transcript。
+      if (!currentId || loadingThread) return;
+      for (const item of state.items) {
+        if (item.type === "user" && !backgroundDeliveryNotice(item.text)) {
+          rememberPromptHistory(item.text, item.images ?? [], item.ts, `${currentId}:item:${item.id}`);
+        }
+      }
+    },
+  );
+
+  createEffect(activeSlashIndex, () => {
+    slashMenuRef
+      ?.querySelector(".slash-item.active")
+      ?.scrollIntoView({ block: "nearest" });
+  });
+
+  createEffect(activeHistoryIndex, () => {
+    historyMenuRef
+      ?.querySelector(".prompt-history-item.active")
+      ?.scrollIntoView({ block: "nearest" });
+  });
+
+  // Slash / history menus open upward; clamp height to space above the composer.
+  createEffect(() => {
+    const slashOpen = slashQuery() !== null;
+    const historyIsOpen = historyOpen();
+    if (!slashOpen && !historyIsOpen) return;
+    void slashSuggestions().length;
+    void globalPromptHistory().length;
+    return { slashOpen, historyIsOpen };
+  }, menus => {
+    if (!menus) return;
+    const { slashOpen, historyIsOpen } = menus;
+    const sync = () => {
+      if (slashOpen) fitSlashMenuHeight(slashMenuRef);
+      if (historyIsOpen) fitSlashMenuHeight(historyMenuRef, { maxHeight: 300 });
+    };
+    const frame = requestAnimationFrame(sync);
+    const host = textareaRef?.closest(".composer, .home-composer");
+    const ro = host instanceof HTMLElement ? new ResizeObserver(sync) : undefined;
+    if (host instanceof HTMLElement) ro?.observe(host);
+    window.addEventListener("resize", sync);
+    return () => {
+      cancelAnimationFrame(frame);
+      ro?.disconnect();
+      window.removeEventListener("resize", sync);
+    };
+  });
+
+  createEffect(
+    () => state.currentId,
+    (currentId, previousId) => {
+      if (!currentId || previousId === undefined || currentId === previousId) return;
+      saveSessionDraft(draftThreadId, text(), attach.images());
+      rememberPromptDraft(text(), attach.images());
+      draftThreadId = currentId;
+      const draft = takeSessionDraft(currentId);
+      setText(draft?.text ?? "");
+      setCursor(draft?.text.length ?? 0);
+      setSlashStart(null);
+      setHistoryOpen(false);
+      attach.set(draft?.images ?? []);
+    },
+  );
+
+  onCleanup(() => {
+    saveSessionDraft(draftThreadId, text(), attach.images());
+    rememberPromptDraft(text(), attach.images());
+  });
+
+  const currentQueuedPrompts = createMemo(() => {
+    const currentId = state.currentId;
+    return currentId ? queuedPrompts().filter((item) => item.threadId === currentId) : [];
+  });
+  const currentQueueHeld = createMemo(() => {
+    const currentId = state.currentId;
+    return !!(currentId && queueHeldThreadIds().has(currentId));
+  });
+
+  const clearInput = () => {
+    setText("");
+    setHistoryOpen(false);
+    attach.clear();
+    if (textareaRef) textareaRef.style.height = "auto";
+  };
+
+  const sendQueuedPromptNow = (item: QueuedPrompt, steerNow = false) => {
+    if (steerNow && running() && !supportsSteer()) return;
+    void dispatchQueuedPrompt(item, steerNow);
+  };
+
+  const withdrawQueuedPrompt = (item: QueuedPrompt) => {
+    removeQueuedPrompt(item.id);
+    const existing = text();
+    const restored = existing.trim() ? `${item.text}\n${existing}` : item.text;
+    setText(restored);
+    attach.set([...item.images, ...attach.images()]);
+    setHistoryOpen(false);
+    setSlashStart(null);
+    setCursor(restored.length);
+    queueMicrotask(() => {
+      textareaRef?.focus();
+      textareaRef?.setSelectionRange(restored.length, restored.length);
+      resizeInput();
+    });
+  };
+
+  // Stage 独立启动，无需等待当前会话结束；普通提示词仍在运行中默认排队。
+  const shouldQueue = (value: string) => running() && !STAGE_COMMAND_PATTERN.test(value);
+  const submit = () => {
+    const value = text().trim();
+    if (empty() || !backendAvailable()) return;
+    const images = attach.images().map((image) => ({ ...image }));
+    const currentId = state.currentId;
+    if (!currentId) return;
+    rememberPromptHistory(value, images);
+    clearInput();
+    if (shouldQueue(value)) {
+      enqueuePrompt(currentId, value, images);
+      return;
+    }
+    // 停止后重新输入同一条时，队列里通常还留着停止前排入的同一份内容；先撤下，
+    // 否则它会在手动这轮结束后再自动投递一次，用户看到两条相同消息。
+    dropQueuedPromptsMatching(currentId, value, images);
+    // 解挂必须晚于本轮 running 置位（与 store 里「编辑历史消息重发」同样的问题）：
+    // 提前解挂会让 dispatcher 在 running 置位前把队列里剩余的条目并发投递出去。
+    void sendPrompt(value, images).finally(() => releasePromptQueue(currentId));
+  };
+
+  const insertSlashSuggestion = (item: SlashSuggestion) => {
+    const start = slashStart();
+    if (start === null) return;
+    const pos = cursor();
+    const insert = item.insertText.endsWith(" ") ? item.insertText : `${item.insertText} `;
+    const next = `${text().slice(0, start)}${insert}${text().slice(pos)}`;
+    const nextCursor = start + insert.length;
+    setText(next);
+    setSlashStart(null);
+    setCursor(nextCursor);
+    queueMicrotask(() => {
+      textareaRef?.focus();
+      textareaRef?.setSelectionRange(nextCursor, nextCursor);
+      resizeInput();
+    });
+  };
+
+  const insertHistoryItem = (item: PromptHistoryItem) => {
+    const nextCursor = item.text.length;
+    setText(item.text);
+    attach.set(item.images ?? []);
+    setHistoryOpen(false);
+    setSlashStart(null);
+    setCursor(nextCursor);
+    queueMicrotask(() => {
+      textareaRef?.focus();
+      textareaRef?.setSelectionRange(nextCursor, nextCursor);
+      resizeInput();
+    });
+  };
+
+  const restoreDraft = () => {
+    const draft = takePromptDraft();
+    if (!draft) return false;
+    const nextCursor = draft.text.length;
+    setText(draft.text);
+    attach.set(draft.images);
+    setHistoryOpen(false);
+    setSlashStart(null);
+    setCursor(nextCursor);
+    queueMicrotask(() => {
+      textareaRef?.focus();
+      textareaRef?.setSelectionRange(nextCursor, nextCursor);
+      resizeInput();
+    });
+    return true;
+  };
+
+  const insertClipboardFilePaths = (data?: DataTransfer | null) => {
+    const seq = ++pastePathsSeq;
+    void resolveClipboardFilePaths(data).then((paths) => {
+      if (seq !== pastePathsSeq || paths.length === 0) return;
+      insertShortcutText(paths.join("\n"), true);
+    });
+  };
+
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (isPasteFilePathsShortcut(e)) {
+      // WebView2 maps Ctrl+Shift+V to "paste as plain text" and strips file items;
+      // preventDefault and read CF_HDROP natively instead of waiting for paste.
+      e.preventDefault();
+      e.stopPropagation();
+      pasteAsPaths = true;
+      insertClipboardFilePaths();
+      queueMicrotask(() => {
+        pasteAsPaths = false;
+      });
+      return;
+    }
+    const suggestions = slashSuggestions();
+    const history = globalPromptHistory();
+    if (historyOpen() && history.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setActiveHistoryIndex((i) => (i + 1) % history.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setActiveHistoryIndex((i) => (i - 1 + history.length) % history.length);
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.isComposing)) {
+        e.preventDefault();
+        insertHistoryItem(history[activeHistoryIndex()] ?? history[0]);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setHistoryOpen(false);
+        return;
+      }
+    }
+    if (slashQuery() !== null && suggestions.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setActiveSlashIndex((i) => (i + 1) % suggestions.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setActiveSlashIndex((i) => (i - 1 + suggestions.length) % suggestions.length);
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.isComposing)) {
+        e.preventDefault();
+        insertSlashSuggestion(suggestions[activeSlashIndex()] ?? suggestions[0]);
+        return;
+      }
+    }
+    if (e.key === "Escape" && slashQuery() !== null) {
+      e.preventDefault();
+      setSlashStart(null);
+      return;
+    }
+
+    if (e.key === "ArrowDown" && empty() && restoreDraft()) {
+      e.preventDefault();
+      return;
+    }
+    if (e.key === "ArrowUp" && empty() && history.length > 0) {
+      e.preventDefault();
+      setSlashStart(null);
+      setActiveHistoryIndex(0);
+      setHistoryOpen(true);
+      return;
+    }
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      const firstQueued = currentQueuedPrompts()[0];
+      if (empty() && firstQueued) {
+        sendQueuedPromptNow(firstQueued, true);
+        return;
+      }
+      submit();
+    }
+  };
+
+  const onPaste = (e: ClipboardEvent) => {
+    const asPaths = pasteAsPaths;
+    pasteAsPaths = false;
+    if (asPaths) {
+      // Ctrl+Shift+V is the explicit "paste file paths" gesture; never add attachments.
+      e.preventDefault();
+      insertClipboardFilePaths(e.clipboardData);
+      return;
+    }
+
+    attach.onPaste(e);
+  };
+
+  const onInput = (e: InputEvent) => {
+    const el = e.currentTarget as HTMLTextAreaElement;
+    const typedSlash = e.inputType === "insertText" && e.data === "/";
+    const trackingSlash = slashStart() !== null;
+    setText(el.value);
+    noteFlow.bump();
+    if (historyOpen()) setHistoryOpen(false);
+    if (typedSlash) void refreshSlashCommands(state.agentKind);
+    updateSlashState(el, typedSlash || trackingSlash);
+  };
+
+  return (
+    <>
+      <Show when={background().length > 0}>
+        <section class="background-tasks" aria-label="后台任务">
+          <div class="background-tasks-head">
+            <span class="background-tasks-title">后台任务</span>
+            <span class="background-tasks-count">{backgroundRunning() ? `${backgroundRunning()} 运行中`
+              : backgroundStopping() ? `${backgroundStopping()} 停止中` : "全部已结束"}</span>
+            <Show when={backgroundHidden() > 0}>
+              <button type="button" class="background-tasks-toggle" aria-expanded={showFinishedTasks() ? "true" : "false"}
+                onClick={() => setShowFinishedTasks(!showFinishedTasks())}>
+                {showFinishedTasks() ? "收起" : backgroundStopping() ? "查看已收起" : "查看已结束"} {backgroundHidden()}
+                <IconChevron size={12} open={showFinishedTasks()} />
+              </button>
+            </Show>
+          </div>
+          <Show when={visibleBackground().length > 0}>
+            <div class="background-tasks-list">
+              <For each={visibleBackground()}>
+                {task => (
+                  <div class={["background-tasks-row", { running: task.running }]}>
+                    <span class="background-tasks-command" title={task.command}>{task.command || "（命令未记录）"}</span>
+                    <span class="background-tasks-meta">{task.running
+                      ? task.startedAt == null ? "运行中" : `运行 ${fmtDuration(Math.max(0, runClock() - task.startedAt)) || "0s"}` : "已结束"} · #{task.id}</span>
+                    <Show when={task.running}>
+                      <button type="button" class="background-tasks-stop"
+                        disabled={stoppingTasks().has(task.id)}
+                        title={`停止后台任务 #${task.id}`}
+                        aria-label={`停止后台任务 ${task.id}`} onClick={() => void stopBackgroundTask(task.id)}>
+                        <IconStop size={12} />{stoppingTasks().has(task.id) ? "停止中" : "停止"}
+                      </button>
+                    </Show>
+                  </div>
+                )}
+              </For>
+            </div>
+          </Show>
+        </section>
+      </Show>
+      <Show when={currentQueuedPrompts().length > 0}>
+        <div class="prompt-queue" aria-label="待发送提示词">
+          <div class="prompt-queue-head">
+            <span>待发送</span>
+            <small>{currentQueueHeld() ? "已停止，可手动发送或撤回" : "当前任务结束后自动发送"}</small>
+          </div>
+          <For each={currentQueuedPrompts()}>
+            {(item, index) => (
+              <div
+                class={["prompt-queue-item", { failed: failedQueueIds().has(item.id) }]}
+              >
+                <span class="prompt-queue-index">{index() + 1}</span>
+                <span class="prompt-queue-text" title={item.text}>{item.text || "附件"}</span>
+                <Show when={item.images.length > 0}>
+                  <span class="prompt-history-attach" title={`${item.images.length} 个附件`}>
+                    <IconFile size={12} />
+                    {item.images.length}
+                  </span>
+                </Show>
+                <button
+                  type="button"
+                  class="prompt-queue-action"
+                  disabled={dispatchingQueueIds().has(item.id)}
+                  onClick={() => withdrawQueuedPrompt(item)}
+                  title="撤回到输入框"
+                >
+                  <IconUndo size={13} />
+                  撤回
+                </button>
+                <button
+                  type="button"
+                  class="prompt-queue-action send-now"
+                  disabled={dispatchingQueueIds().has(item.id) || (running() && !supportsSteer())}
+                  onClick={() => sendQueuedPromptNow(item, true)}
+                  title={
+                    failedQueueIds().has(item.id)
+                      ? "重试发送"
+                      : running()
+                        ? supportsSteer()
+                          ? "立即作为引导发送"
+                          : "等待当前轮次结束后自动发送"
+                        : "立即发送"
+                  }
+                >
+                  <IconSend size={13} />
+                  {dispatchingQueueIds().has(item.id) ? "发送中" : "发送"}
+                </button>
+              </div>
+            )}
+          </For>
+        </div>
+      </Show>
+    <div
+      class={["composer", { "is-dragging": attach.dragging() }]}
+    >
+      <noteFlow.Notes />
+      <ImageAttachmentStrip images={attach.images()} onRemove={attach.remove} />
+      <Show when={slashQuery() !== null}>
+        <div ref={slashMenuRef} class="slash-menu">
+          <div class="slash-menu-head">
+            {providerName()} commands
+          </div>
+          <Show
+            when={slashSuggestions().length > 0}
+            fallback={<div class="slash-empty">暂无可用项</div>}
+          >
+            <For each={slashSuggestions()}>
+              {(item, index) => (
+                <button
+                  type="button"
+                  class={{ "slash-item": true, active: index() === activeSlashIndex() }}
+                  onMouseEnter={() => setActiveSlashIndex(index())}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    insertSlashSuggestion(item);
+                  }}
+                >
+                  <span class="slash-title">{item.title}</span>
+                  <span class="slash-detail">{item.detail}</span>
+                  <span class="slash-kind">{item.kind}</span>
+                </button>
+              )}
+            </For>
+          </Show>
+        </div>
+      </Show>
+      <Show when={historyOpen()}>
+        <div ref={historyMenuRef} class="slash-menu prompt-history-menu">
+          <div class="slash-menu-head">历史输入</div>
+          <For each={globalPromptHistory()}>
+            {(item, index) => (
+              <button
+                type="button"
+                class={{ "prompt-history-item": true, active: index() === activeHistoryIndex() }}
+                onMouseEnter={() => setActiveHistoryIndex(index())}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  insertHistoryItem(item);
+                }}
+              >
+                <span class="prompt-history-text">{item.text}</span>
+                <Show when={item.images.length > 0}>
+                  <span class="prompt-history-attach" title={`${item.images.length} 个附件`}>
+                    <IconFile size={12} />
+                    {item.images.length}
+                  </span>
+                </Show>
+              </button>
+            )}
+          </For>
+        </div>
+      </Show>
+      <div class="composer-input-wrap">
+        <textarea
+          ref={textareaRef}
+          class="composer-input"
+          placeholder={
+            !backendAvailable()
+              ? `${providerName()}：迁移未完成，在下方模型选择器选择 Lyra 模型即可改绑并保留历史`
+              : running()
+              ? supportsSteer()
+                ? `${providerName()} 正在工作…输入并回车加入队列；输入为空时回车可立即引导`
+                : `${providerName()} 正在工作…输入并回车加入队列，任务结束后自动发送`
+              : `给 ${providerName()} 下达任务，Enter 发送，Shift+Enter 换行，可粘贴或拖入文件`
+          }
+          value={text()}
+          onInput={onInput}
+          onKeyDown={onKeyDown}
+          onClick={(e) => updateSlashState(e.currentTarget)}
+          onKeyUp={(e) => updateSlashState(e.currentTarget)}
+          onPaste={onPaste}
+          rows={3}
+        />
+      </div>
+      <div class="composer-bar">
+        <Show when={!simpleMode()}>
+          <ConfigSelects
+            agentKind={state.agentKind}
+            agentKinds={agentKinds()}
+            model={shownModel()}
+            onPickModel={(k, m) => { setPicked(true); void pickThreadModel(k, m); }}
+            anchorTo=".composer"
+            favorites
+            disabled={running()}
+          />
+        </Show>
+        <Show when={running() || contextUsage() || cacheUsage()}>
+          <span class="composer-run-stats">
+            <Show when={running()}>
+              <span class="composer-run-dot" aria-hidden="true" />
+              <span title={`本轮已运行 ${runElapsed()}`}>{runElapsed()}</span>
+            </Show>
+            <Show when={contextUsage()}>
+              {usage => (
+                <>
+                  <Show when={running()}><span class="composer-run-sep">·</span></Show>
+                  <span title={usage().used == null ? "上下文用量尚未上报" : `上下文 ${fmtTokens(usage().used!)} / ${usage().limit == null ? "未知上限" : fmtTokens(usage().limit!)} tokens（最近一次模型请求）`}>
+                    上下文 {usage().used == null ? "—" : formatContextTokens(usage().used!)}/{usage().limit == null ? "—" : formatContextTokens(usage().limit!)}
+                  </span>
+                </>
+              )}
+            </Show>
+            <Show when={running()}>
+              <span class="composer-run-sep">·</span>
+              <Show when={waitingForResults()} fallback={
+                <span title="实时输出速度：优先采用服务端 output tokens / 模型请求耗时（含 Thinking）；首次用量上报前为文本估算，不含工具执行等待。">
+                  ≈{tokenSpeed()} tok/s
+                </span>
+              }>{label => <span role="status" title="任务尚未结束；结果到达后自动续做，等待期间不请求模型，可补充或停止。">{label()}</span>}</Show>
+            </Show>
+            <Show when={running() || cacheUsage()}>
+              <Show when={running() || contextUsage()}><span class="composer-run-sep">·</span></Show>
+              <Show when={cacheUsage()} fallback={<span title="缓存命中率尚未上报" aria-label="缓存命中率尚未上报">—%</span>}>
+                {usage => (
+                  <span title={`缓存命中率（当前会话累计）：缓存读取 ${fmtTokens(usage().read)} / 输入 ${fmtTokens(usage().input)} tokens；仅统计已上报用量，未提供缓存明细时按 0 计。`}
+                    aria-label={`缓存命中率 ${usage().rate}%`}>
+                    {usage().rate}%
+                  </span>
+                )}
+              </Show>
+            </Show>
+          </span>
+        </Show>
+        <div class="composer-actions">
+          <span class={["composer-stop-slot", { hidden: !running() }]}>
+            <button
+              class="composer-btn stop"
+              onClick={requestStop}
+              title="停止"
+              disabled={!running()}
+            >
+              <IconStop size={16} />
+            </button>
+          </span>
+          <button
+            class="composer-btn send"
+            disabled={empty() || !backendAvailable()}
+            onClick={submit}
+            title={!backendAvailable() ? "后端未识别或迁移未完成：先在模型选择器选择 Lyra 模型" : shouldQueue(text().trim()) ? "加入提示词队列" : "发送"}
+          >
+            <IconSend size={16} />
+          </button>
+        </div>
+      </div>
+    </div>
+    </>
+  );
+}
