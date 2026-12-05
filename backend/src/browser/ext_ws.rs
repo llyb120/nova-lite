@@ -37,6 +37,7 @@ const EXTENSION_FILES: [(&str, &str); 5] = [
 ];
 
 const WS_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const AUTO_RELOAD_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 
 pub(crate) fn runtime_hash() -> &'static str {
     proto_runtime_hash()
@@ -69,6 +70,19 @@ pub(crate) fn version_is_older(installed: Option<&str>, target: Option<&str>) ->
     false
 }
 
+/// Returns `true` ONLY when BOTH `installed` and `target` are non-empty semver strings and
+/// `installed < target`. Used exclusively for auto-reload decisions so failed/empty `status`
+/// RPCs never trigger `reload_ext`.
+pub(crate) fn version_is_strictly_older(installed: Option<&str>, target: Option<&str>) -> bool {
+    let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(i) = installed.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    version_is_older(Some(i), Some(t))
+}
+
 pub(crate) struct WsReply {
     pub value: Value,
     pub binary: Option<Vec<u8>>,
@@ -91,6 +105,10 @@ pub(crate) struct ExtBridge {
     connect_notify: Notify,
     prefer_headless: AtomicBool,
     session_headless: Mutex<HashMap<String, (bool, Instant)>>,
+    /// Per-browser auto-reload cooldown `(target_ver, last_sent_at)`.
+    /// Keyed by browser name rather than `clientId` because `chrome.runtime.reload()`
+    /// clears `chrome.storage.session` and rotates `clientId` on every reload.
+    auto_reload_cooldown: Mutex<HashMap<&'static str, (String, Instant)>>,
     host: OnceLock<CoreHost>,
     #[cfg(test)]
     test_ignore_origins: Mutex<Vec<String>>,
@@ -108,10 +126,22 @@ impl ExtBridge {
             connect_notify: Notify::new(),
             prefer_headless: AtomicBool::new(false),
             session_headless: Mutex::new(HashMap::new()),
+            auto_reload_cooldown: Mutex::new(HashMap::new()),
             host: OnceLock::new(),
             #[cfg(test)]
             test_ignore_origins: Mutex::new(Vec::new()),
         }
+    }
+
+    fn try_acquire_auto_reload(&self, browser: &'static str, target_ver: &str) -> bool {
+        let mut guard = self.auto_reload_cooldown.lock().unwrap();
+        if let Some((ver, at)) = guard.get(browser) {
+            if ver == target_ver && at.elapsed() < AUTO_RELOAD_COOLDOWN {
+                return false;
+            }
+        }
+        guard.insert(browser, (target_ver.to_string(), Instant::now()));
+        true
     }
 
     fn ignore_origins(&self) -> Vec<String> {
@@ -134,12 +164,9 @@ impl ExtBridge {
         if origins.is_empty() {
             return;
         }
+        // Only transmit ignoreOrigins (never include `version`, preventing accidental upgrade checks).
         let msg = json!({
             "type": "hello",
-            "version": bundled_version(),
-            "runtimeHash": runtime_hash(),
-            "runtimeCached": true,
-            "binaryFrames": true,
             "ignoreOrigins": origins,
         })
         .to_string();
@@ -488,8 +515,7 @@ pub(crate) async fn import_cookies(host: &CoreHost, cookies: &[Value]) -> Result
     Ok(res["count"].as_u64().unwrap_or(filtered.len() as u64) as usize)
 }
 
-pub(crate) async fn extension_statuses(host: &CoreHost) -> Vec<Value> {
-    let state = bridge(host);
+async fn collect_statuses_for(state: &ExtBridge) -> Vec<Value> {
     let list: Vec<(String, u64, &'static str, mpsc::UnboundedSender<String>)> = {
         state
             .clients
@@ -515,11 +541,15 @@ pub(crate) async fn extension_statuses(host: &CoreHost) -> Vec<Value> {
     out
 }
 
-/// Fetches status once per connected extension, reloads strictly older versions (`semver <`),
-/// waits event-driven for reconnect, and only reports `upgraded` when post-reload version verified.
-pub(crate) async fn upgrade_and_collect_statuses(host: &CoreHost) -> (Vec<Value>, Vec<Value>) {
-    let state = bridge(host);
-    let target_ver = bundled_version();
+/// Fetches status once per connected extension, reloads strictly older versions (`semver <`)
+/// subject to a per-browser 5-minute cooldown, waits event-driven for reconnect, and only
+/// reports `upgraded` when post-reload version verified.
+///
+/// Failed/timed-out `status` RPCs or missing `version` fields NEVER trigger `reload_ext`.
+async fn upgrade_and_collect_statuses_for(
+    state: &ExtBridge,
+    target_ver: Option<String>,
+) -> (Vec<Value>, Vec<Value>) {
     let list: Vec<(String, u64, &'static str, mpsc::UnboundedSender<String>)> = {
         state
             .clients
@@ -529,18 +559,46 @@ pub(crate) async fn upgrade_and_collect_statuses(host: &CoreHost) -> (Vec<Value>
             .map(|(id, c)| (id.clone(), c.conn_id, c.browser, c.tx.clone()))
             .collect()
     };
-    let mut reloaded_ids: HashMap<String, &'static str> = HashMap::new();
+    let mut reloaded_browsers: HashSet<&'static str> = HashSet::new();
     let mut statuses = Vec::with_capacity(list.len());
     for (id, conn_id, browser, tx) in list {
-        let status = state
+        let status = match state
             .call_client(conn_id, &tx, "status", json!({}), Duration::from_secs(3), None)
             .await
-            .unwrap_or(Value::Null);
-        if version_is_older(status["version"].as_str(), target_ver.as_deref()) {
-            if state.call_client(conn_id, &tx, "reload_ext", json!({}), Duration::from_secs(3), None).await.is_ok() {
-                state.disconnect_client(&id, conn_id);
-                reloaded_ids.insert(id, browser);
+        {
+            Ok(val) => val,
+            Err(_) => {
+                // Never mistake a failed/timed-out status RPC for an outdated extension!
+                statuses.push(json!({
+                    "clientId": id,
+                    "browser": browser,
+                    "version": Value::Null,
+                    "incognitoAllowed": false,
+                }));
                 continue;
+            }
+        };
+        if version_is_strictly_older(status["version"].as_str(), target_ver.as_deref()) {
+            if let Some(target) = target_ver.as_deref() {
+                if state.try_acquire_auto_reload(browser, target) {
+                    if let Ok(reply) = state
+                        .call_client(
+                            conn_id,
+                            &tx,
+                            "reload_ext",
+                            json!({ "targetVersion": target }),
+                            Duration::from_secs(3),
+                            None,
+                        )
+                        .await
+                    {
+                        if reply["reloading"] != false {
+                            state.disconnect_client(&id, conn_id);
+                            reloaded_browsers.insert(browser);
+                            continue;
+                        }
+                    }
+                }
             }
         }
         statuses.push(json!({
@@ -551,13 +609,15 @@ pub(crate) async fn upgrade_and_collect_statuses(host: &CoreHost) -> (Vec<Value>
         }));
     }
     let mut upgraded = Vec::new();
-    if !reloaded_ids.is_empty() {
-        // Event-driven wait up to 3.5s until reloaded clients reconnect (returns immediately when ready).
+    if !reloaded_browsers.is_empty() {
+        // Event-driven wait up to 3.5s until reloaded browser(s) reconnect (clientId rotates across reload).
         let deadline = Instant::now() + Duration::from_millis(3500);
         loop {
             let all_back = {
                 let clients = state.clients.lock().unwrap();
-                reloaded_ids.keys().all(|id| clients.contains_key(id))
+                reloaded_browsers
+                    .iter()
+                    .all(|b| clients.values().any(|c| c.browser == *b))
             };
             if all_back {
                 break;
@@ -569,19 +629,24 @@ pub(crate) async fn upgrade_and_collect_statuses(host: &CoreHost) -> (Vec<Value>
             let notified = state.connect_notify.notified();
             let _ = tokio::time::timeout(left.min(Duration::from_millis(250)), notified).await;
         }
-        statuses = extension_statuses(host).await;
+        statuses = collect_statuses_for(state).await;
         let mut seen_upgraded = HashSet::new();
         for s in &statuses {
-            if let Some(cid) = s["clientId"].as_str() {
-                if let Some(&browser) = reloaded_ids.get(cid) {
-                    if !version_is_older(s["version"].as_str(), target_ver.as_deref()) && seen_upgraded.insert(browser) {
-                        upgraded.push(json!(browser));
-                    }
+            if let Some(b) = s["browser"].as_str() {
+                if reloaded_browsers.contains(b)
+                    && !version_is_older(s["version"].as_str(), target_ver.as_deref())
+                    && seen_upgraded.insert(b)
+                {
+                    upgraded.push(json!(b));
                 }
             }
         }
     }
     (upgraded, statuses)
+}
+
+pub(crate) async fn upgrade_and_collect_statuses(host: &CoreHost) -> (Vec<Value>, Vec<Value>) {
+    upgrade_and_collect_statuses_for(&bridge(host), bundled_version()).await
 }
 
 pub(crate) fn primary_client_id(host: &CoreHost) -> Option<String> {
@@ -1135,13 +1200,15 @@ mod tests {
         assert!(hello["runtime"].as_str().unwrap().contains("__novaBrowser"));
         assert!(hello["ignoreOrigins"].is_array());
 
-        // Dynamic ignoreOrigins update via push_ignore_origins delivers a follow-up hello frame.
+        // Dynamic ignoreOrigins update via push_ignore_origins delivers a minimal hello frame
+        // WITHOUT `version` (so it never re-triggers extension upgrade checks).
         *state.test_ignore_origins.lock().unwrap() = vec!["http://127.0.0.1:54321".into()];
         state.push_ignore_origins();
         let update_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
         let update: Value = serde_json::from_str(&update_txt).unwrap();
         assert_eq!(update["type"], "hello");
         assert_eq!(update["ignoreOrigins"], json!(["http://127.0.0.1:54321"]));
+        assert!(update.get("version").is_none(), "push_ignore_origins must not carry version");
 
         // 3. Round-trip command over persistent WebSocket.
         let (_, conn_id, _, tx) = state.primary_client().unwrap();
@@ -1238,6 +1305,116 @@ mod tests {
         assert!(!version_is_older(Some("0.10.0"), Some("0.2.12")));
         assert!(!version_is_older(Some("1.0.0"), Some("0.2.12")));
         assert!(!version_is_older(Some("0.2.11"), None));
+        // Strict auto-reload predicate must NEVER treat None/empty as older!
+        assert!(!version_is_strictly_older(None, Some("0.2.14")));
+        assert!(!version_is_strictly_older(Some(""), Some("0.2.14")));
+        assert!(!version_is_strictly_older(Some("   "), Some("0.2.14")));
+        assert!(version_is_strictly_older(Some("0.2.13"), Some("0.2.14")));
+        assert!(!version_is_strictly_older(Some("0.2.14"), Some("0.2.14")));
+        assert!(!version_is_strictly_older(Some("0.2.15"), Some("0.2.14")));
+    }
+
+    #[tokio::test]
+    async fn upgrade_skips_reload_on_status_error_or_null_and_enforces_cooldown() {
+        let state = Arc::new(ExtBridge::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let shared = state.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                let s = shared.clone();
+                tokio::spawn(async move {
+                    let _ = handle_connection(stream, s).await;
+                });
+            }
+        });
+
+        let connect_client = |client_id: &'static str| async move {
+            let mut req = format!("ws://127.0.0.1:{port}/ws?clientId={client_id}&runtimeHash={}", runtime_hash())
+                .into_client_request()
+                .unwrap();
+            req.headers_mut().insert("Origin", format!("chrome-extension://{EXTENSION_ID}").parse().unwrap());
+            req.headers_mut().insert("User-Agent", "Mozilla/5.0 Supermium/126.0 Chrome/126.0".parse().unwrap());
+            let stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let (mut ws, _) = tokio_tungstenite::client_async(req, stream).await.unwrap();
+            let _hello = ws.next().await.unwrap().unwrap();
+            ws
+        };
+
+        // 1. status RPC returns error -> MUST NOT send reload_ext!
+        let mut ws1 = connect_client("cid-err").await;
+        let s1 = state.clone();
+        let t1 = tokio::spawn(async move {
+            upgrade_and_collect_statuses_for(&s1, Some("0.2.14".into())).await
+        });
+        let cmd1: Value = serde_json::from_str(&ws1.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_eq!(cmd1["op"], "status");
+        ws1.send(Message::Text(json!({"type":"reply","id":cmd1["id"],"error":"incognito failed"}).to_string().into())).await.unwrap();
+        let (upg1, st1) = t1.await.unwrap();
+        assert!(upg1.is_empty());
+        assert_eq!(st1[0]["version"], Value::Null);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), ws1.next()).await.is_err(),
+            "status error must NOT trigger reload_ext"
+        );
+
+        // 2. status RPC returns missing version (null) -> MUST NOT send reload_ext!
+        let s2 = state.clone();
+        let t2 = tokio::spawn(async move {
+            upgrade_and_collect_statuses_for(&s2, Some("0.2.14".into())).await
+        });
+        let cmd2: Value = serde_json::from_str(&ws1.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_eq!(cmd2["op"], "status");
+        ws1.send(Message::Text(json!({"type":"reply","id":cmd2["id"],"result":{"incognitoAllowed":true}}).to_string().into())).await.unwrap();
+        let (upg2, _) = t2.await.unwrap();
+        assert!(upg2.is_empty());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), ws1.next()).await.is_err(),
+            "missing version in status reply must NOT trigger reload_ext"
+        );
+
+        // 3. status RPC returns strictly older version "0.2.12" -> 1st attempt sends reload_ext with targetVersion,
+        //    and after reconnect with a BRAND-NEW rotated clientId, 2nd attempt within 5m cooldown sends NO reload_ext!
+        let s3 = state.clone();
+        let t3 = tokio::spawn(async move {
+            upgrade_and_collect_statuses_for(&s3, Some("0.2.14".into())).await
+        });
+        let cmd3: Value = serde_json::from_str(&ws1.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_eq!(cmd3["op"], "status");
+        ws1.send(Message::Text(json!({"type":"reply","id":cmd3["id"],"result":{"version":"0.2.12","incognitoAllowed":false}}).to_string().into())).await.unwrap();
+        let reload_cmd: Value = serde_json::from_str(&ws1.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_eq!(reload_cmd["op"], "reload_ext");
+        assert_eq!(reload_cmd["args"]["targetVersion"], "0.2.14");
+        ws1.send(Message::Text(json!({"type":"reply","id":reload_cmd["id"],"result":{"reloading":true}}).to_string().into())).await.unwrap();
+        drop(ws1);
+
+        // Simulate unpacked extension reloaded from stale dir with a rotated clientId (still 0.2.12)!
+        let mut ws2 = connect_client("cid-rotated-new-uuid").await;
+        let post_status_cmd: Value = serde_json::from_str(&ws2.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_eq!(post_status_cmd["op"], "status");
+        ws2.send(Message::Text(json!({"type":"reply","id":post_status_cmd["id"],"result":{"version":"0.2.12","incognitoAllowed":false}}).to_string().into())).await.unwrap();
+        let (upg3, _) = t3.await.unwrap();
+        assert!(upg3.is_empty(), "version remained 0.2.12 so upgraded must stay empty");
+
+        // Next collect_statuses call on the reconnected stale extension MUST hit 5m cooldown and NOT send reload_ext!
+        let s4 = state.clone();
+        let t4 = tokio::spawn(async move {
+            upgrade_and_collect_statuses_for(&s4, Some("0.2.14".into())).await
+        });
+        let cmd4: Value = serde_json::from_str(&ws2.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_eq!(cmd4["op"], "status");
+        ws2.send(Message::Text(json!({"type":"reply","id":cmd4["id"],"result":{"version":"0.2.12","incognitoAllowed":false}}).to_string().into())).await.unwrap();
+        let (upg4, st4) = t4.await.unwrap();
+        assert!(upg4.is_empty());
+        assert_eq!(st4[0]["version"], "0.2.12");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), ws2.next()).await.is_err(),
+            "cooldown must suppress repeated reload_ext for same browser+targetVersion even after clientId rotation"
+        );
+
+        drop(ws2);
+        server.abort();
     }
 
     #[test]

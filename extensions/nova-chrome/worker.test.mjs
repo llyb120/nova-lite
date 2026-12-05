@@ -44,8 +44,11 @@ function createHarness(overrides = {}) {
   let win = { id: 5, state: 'normal', incognito: false };
   const chrome = {
     downloads: { search: async () => [] },
-    extension: { isAllowedIncognitoAccess: async () => true },
-    storage: { session: { get: async () => ({}), set: async () => {} }, local: { get: async () => ({}), set: async () => {} } },
+    extension: { isAllowedIncognitoAccess: async () => true, ...overrides.extension },
+    storage: {
+      session: { get: async () => ({}), set: async () => {}, ...overrides.storage?.session },
+      local: { get: async () => ({}), set: async () => {}, ...overrides.storage?.local },
+    },
     tabs: {
       query: async () => [tab],
       get: async () => ({ ...tab }),
@@ -100,6 +103,7 @@ function createHarness(overrides = {}) {
       onMessage: event(),
       onInstalled: event(),
       onStartup: event(),
+      ...overrides.runtime,
     },
     alarms: { onAlarm: event(), create: async () => {} },
   };
@@ -1242,7 +1246,7 @@ test('worker enforces hello.ignoreOrigins across tabs inventory, open/goto/view/
     WebSocket: IgnoreWS,
     fetch: async (url) => {
       if (url === 'http://127.0.0.1:47653/health') {
-        return { ok: true, json: async () => ({ ok: true, app: 'nova', version: '0.2.13' }) };
+        return { ok: true, json: async () => ({ ok: true, app: 'nova', version: '0.2.14' }) };
       }
       throw new TypeError('refused');
     },
@@ -1292,4 +1296,147 @@ test('worker enforces hello.ignoreOrigins across tabs inventory, open/goto/view/
   wsInstance.close();
   res = await scope.__exec('tabs', {});
   assert.equal(res.tabs.find(t => t.url.includes('54321')).controllable, true);
+});
+
+test('safeReload enforces per-version single-shot, 60s max-2 rate limit, concurrency lock, and fail-closed storage guard', async () => {
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  const persistentLocal = {};
+  const makeLocalStorage = () => ({
+    get: async (keys) => {
+      const list = Array.isArray(keys) ? keys : [keys];
+      const out = {};
+      for (const k of list) if (k in persistentLocal) out[k] = structuredClone(persistentLocal[k]);
+      return out;
+    },
+    set: async (obj) => {
+      for (const [k, v] of Object.entries(obj)) persistentLocal[k] = structuredClone(v);
+    },
+  });
+
+  // 1. Concurrent hello + reload_ext for same targetVersion only triggers 1 reload (in-memory lock),
+  //    and after a simulated SW restart, same targetVersion is permanently skipped!
+  let reloads = 0;
+  let ws1 = null;
+  class ReloadWS {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      ws1 = this;
+      setTimeout(() => this.onopen?.(), 5);
+    }
+    send() {}
+    close() { this.readyState = 3; this.onclose?.(); }
+  }
+  ReloadWS.OPEN = 1;
+
+  const h1 = createHarness({
+    WebSocket: ReloadWS,
+    fetch: async (url) => {
+      if (url === 'http://127.0.0.1:47653/health') return { ok: true, json: async () => ({ ok: true, app: 'nova', version: '0.2.14' }) };
+      throw new TypeError('refused');
+    },
+    storage: { local: makeLocalStorage() },
+    runtime: {
+      getManifest: () => ({ version: '0.2.12' }),
+      reload: () => { reloads++; },
+    },
+  });
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand; globalThis.__sockets = sockets;', h1.scope);
+  await new Promise(r => globalThis.setTimeout(r, 35));
+
+  // Initial hello with binaryFrames:true + newer version, concurrent with a second hello (without binaryFrames) and reload_ext
+  const pHello1 = ws1.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.14', binaryFrames: true }) });
+  const pHello2 = ws1.onmessage({ data: JSON.stringify({ type: 'hello', ignoreOrigins: ['http://127.0.0.1:54321'] }) });
+  const rConcurrent = await h1.scope.__exec('reload_ext', { targetVersion: '0.2.14' });
+  await Promise.all([pHello1, pHello2]);
+  assert.equal(reloads, 1, 'concurrent hello + reload_ext must only invoke chrome.runtime.reload once');
+  assert.equal(rConcurrent.reloading, false);
+  assert.equal(rConcurrent.skipped, 'in_progress');
+  // Follow-up hello without binaryFrames (push_ignore_origins) must preserve binaryFrames === true!
+  assert.equal(h1.scope.__sockets.get('http://127.0.0.1:47653').binaryFrames, true);
+
+  // 2. Simulate extension restart (fresh VM context, SAME persistent chrome.storage.local, still stale version 0.2.12).
+  const h2 = createHarness({
+    storage: { local: makeLocalStorage() },
+    runtime: { getManifest: () => ({ version: '0.2.12' }), reload: () => { reloads++; } },
+  });
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', h2.scope);
+  const rSameVer = await h2.scope.__exec('reload_ext', { targetVersion: '0.2.14' });
+  assert.equal(rSameVer.reloading, false);
+  assert.equal(rSameVer.skipped, 'already_reloaded_for_version');
+  assert.equal(reloads, 1);
+
+  // 3. Even when an external/legacy backend sends reload_ext WITHOUT targetVersion repeatedly across restarts,
+  //    60s sliding window hard ceiling (RELOAD_MAX_IN_WINDOW = 2) caps total reloads at 2!
+  const rNoVer1 = await h2.scope.__exec('reload_ext', {});
+  assert.equal(rNoVer1.reloading, true);
+  await new Promise(r => globalThis.setTimeout(r, 230));
+  assert.equal(reloads, 2);
+
+  const h3 = createHarness({
+    storage: { local: makeLocalStorage() },
+    runtime: { getManifest: () => ({ version: '0.2.12' }), reload: () => { reloads++; } },
+  });
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', h3.scope);
+  const rNoVer2 = await h3.scope.__exec('reload_ext', {});
+  assert.equal(rNoVer2.reloading, false);
+  assert.equal(rNoVer2.skipped, 'rate_limited');
+  await new Promise(r => globalThis.setTimeout(r, 230));
+  assert.equal(reloads, 2, 'sliding window must cap reloads at 2 within 60s');
+
+  // 4. Fail-closed when chrome.storage.local throws on get/set -> MUST refuse reload!
+  let failClosedReloads = 0;
+  const h4 = createHarness({
+    storage: {
+      local: {
+        get: async () => { throw Error('disk locked'); },
+        set: async () => { throw Error('disk locked'); },
+      },
+    },
+    runtime: { getManifest: () => ({ version: '0.2.12' }), reload: () => { failClosedReloads++; } },
+  });
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', h4.scope);
+  const rFail = await h4.scope.__exec('reload_ext', { targetVersion: '0.2.14' });
+  assert.equal(rFail.reloading, false);
+  assert.equal(rFail.skipped, 'storage_error');
+  assert.equal(failClosedReloads, 0);
+});
+
+test('getIncognitoAllowed supports callback-only API and never throws in status/tabs on failure', async () => {
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+
+  // 1. Throwing/rejecting isAllowedIncognitoAccess must fall back to false without breaking status!
+  const hThrow = createHarness({
+    extension: {
+      isAllowedIncognitoAccess: () => { throw new TypeError('unsupported in Supermium'); },
+    },
+    storage: {
+      session: {
+        get: async () => { throw Error('session storage unavailable'); },
+        set: async () => { throw Error('session storage unavailable'); },
+      },
+    },
+    runtime: { getManifest: () => ({ version: '0.2.14' }) },
+  });
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', hThrow.scope);
+  const stThrow = await hThrow.scope.__exec('status', {});
+  assert.equal(stThrow.version, '0.2.14');
+  assert.equal(stThrow.incognitoAllowed, false);
+  const tabsThrow = await hThrow.scope.__exec('tabs', {});
+  assert.equal(tabsThrow.incognitoAllowed, false);
+
+  // 2. Callback-only isAllowedIncognitoAccess(cb) resolves true cleanly!
+  const hCb = createHarness({
+    extension: {
+      isAllowedIncognitoAccess(cb) {
+        if (typeof cb !== 'function') throw new TypeError('No matching signature');
+        setTimeout(() => cb(true), 5);
+      },
+    },
+    runtime: { getManifest: () => ({ version: '0.2.14' }) },
+  });
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', hCb.scope);
+  const stCb = await hCb.scope.__exec('status', {});
+  assert.equal(stCb.version, '0.2.14');
+  assert.equal(stCb.incognitoAllowed, true);
 });

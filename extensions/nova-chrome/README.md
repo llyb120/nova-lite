@@ -1,4 +1,4 @@
-# Nova Chrome 独立扩展（v0.2.13 · Nova Lite / Win7 + Supermium）
+# Nova Chrome 独立扩展（v0.2.14 · Nova Lite / Win7 + Supermium）
 
 扩展独立安装和发布。Nova Lite 的 `browser_*` 工具通过持久化本地 WebSocket（支持二进制截图帧与即时取消）与本扩展通信，复用用户 Supermium / Chrome 的登录态与标签页；并在被操作页面内渲染 Top-Layer 虚拟鼠标指针完成所有点击、聚焦输入、悬停、拖拽与滚动操作。
 

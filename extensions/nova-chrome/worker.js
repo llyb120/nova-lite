@@ -1,4 +1,4 @@
-// Nova Chrome Extension v0.2.13 — Persistent WebSocket (JSON + Binary JPEG) + Atomic Pointer-Driven CDP Executor.
+// Nova Chrome Extension v0.2.14 — Persistent WebSocket (JSON + Binary JPEG) + Atomic Pointer-Driven CDP Executor.
 // Receives hash-stamped page_runtime.js from Nova on WS hello (single source of truth).
 let model, loading;
 const sockets = new Map(); // origin -> { ws, open, binaryFrames, ignoreOrigins, callHost }
@@ -6,6 +6,9 @@ const reconnects = new Map();
 const connecting = new Set();
 let pageRuntime = '';
 let pageRuntimeHash = '';
+let reloading = false;
+const RELOAD_WINDOW_MS = 60_000;
+const RELOAD_MAX_IN_WINDOW = 2;
 
 const attached = new Set();
 const attaching = new Map(); // tabId -> Promise (per-tab idempotent attach lock)
@@ -60,7 +63,10 @@ function triggerCancel(cmdId) {
   }
 }
 
-const ready = () => (loading ??= chrome.storage.session.get(['model', 'pageRuntime', 'pageRuntimeHash']).then(({ model: saved, pageRuntime: rt, pageRuntimeHash: rth }) => {
+const ready = () => (loading ??= (chrome.storage?.session?.get
+  ? chrome.storage.session.get(['model', 'pageRuntime', 'pageRuntimeHash']).catch(() => ({}))
+  : Promise.resolve({})
+).then(({ model: saved, pageRuntime: rt, pageRuntimeHash: rth } = {}) => {
   model = saved ?? { clientId: crypto.randomUUID(), next: 1, tabs: {} };
   if (!pageRuntime && typeof rt === 'string' && rt) {
     pageRuntime = rt;
@@ -68,8 +74,102 @@ const ready = () => (loading ??= chrome.storage.session.get(['model', 'pageRunti
   }
   return model;
 }));
-const save = () => chrome.storage.session.set({ model });
+const save = () => (chrome.storage?.session?.set ? chrome.storage.session.set({ model }).catch(() => {}) : Promise.resolve());
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function getIncognitoAllowed() {
+  try {
+    const fn = chrome.extension?.isAllowedIncognitoAccess;
+    if (typeof fn !== 'function') return false;
+    return await new Promise(resolve => {
+      let settled = false;
+      const done = val => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(Boolean(val));
+        }
+      };
+      const timer = setTimeout(() => done(false), 1500);
+      try {
+        if (fn.length >= 1) {
+          const ret = fn.call(chrome.extension, done);
+          if (ret && typeof ret.then === 'function') ret.then(done, () => done(false));
+        } else {
+          const ret = fn.call(chrome.extension);
+          if (ret && typeof ret.then === 'function') {
+            ret.then(done, () => done(false));
+          } else if (typeof ret === 'boolean') {
+            done(ret);
+          } else {
+            const retCb = fn.call(chrome.extension, done);
+            if (retCb && typeof retCb.then === 'function') retCb.then(done, () => done(false));
+          }
+        }
+      } catch {
+        try {
+          const retCb = fn.call(chrome.extension, done);
+          if (retCb && typeof retCb.then === 'function') retCb.then(done, () => done(false));
+        } catch {
+          done(false);
+        }
+      }
+    });
+  } catch {
+    return false;
+  }
+}
+
+async function safeReload(targetVersion = '', delayMs = 0) {
+  if (reloading) return { reloading: false, skipped: 'in_progress' };
+  const storage = chrome.storage?.local;
+  if (!storage?.get || !storage?.set) {
+    return { reloading: false, skipped: 'storage_unavailable' };
+  }
+  reloading = true;
+  const verKey = typeof targetVersion === 'string' ? targetVersion.trim() : '';
+  try {
+    // Fail-closed: if chrome.storage.local fails to read or write, refuse auto-reload
+    // so we can never hit Chromium's kFastReloadCount (5 reloads / 10s) circuit breaker.
+    const stored = await storage.get(['reloadedFor', 'reloadGuard']);
+    const now = Date.now();
+    const prevGuard = stored?.reloadGuard && typeof stored.reloadGuard === 'object' ? stored.reloadGuard : {};
+    const versions = prevGuard.versions && typeof prevGuard.versions === 'object' ? { ...prevGuard.versions } : {};
+    if (typeof stored?.reloadedFor === 'string' && stored.reloadedFor && !versions[stored.reloadedFor]) {
+      versions[stored.reloadedFor] = now;
+    }
+    if (verKey && versions[verKey]) {
+      reloading = false;
+      return { reloading: false, skipped: 'already_reloaded_for_version' };
+    }
+    const recent = (Array.isArray(prevGuard.timestamps) ? prevGuard.timestamps : [])
+      .filter(ts => typeof ts === 'number' && Number.isFinite(ts) && now - ts >= 0 && now - ts < RELOAD_WINDOW_MS);
+    if (recent.length >= RELOAD_MAX_IN_WINDOW) {
+      reloading = false;
+      return { reloading: false, skipped: 'rate_limited' };
+    }
+    recent.push(now);
+    if (verKey) versions[verKey] = now;
+    const nextPayload = {
+      reloadGuard: { timestamps: recent, versions },
+      ...(verKey ? { reloadedFor: verKey } : {}),
+    };
+    await storage.set(nextPayload);
+    const trigger = () => {
+      try {
+        chrome.runtime.reload();
+      } catch {
+        reloading = false;
+      }
+    };
+    if (delayMs > 0) setTimeout(trigger, delayMs);
+    else trigger();
+    return { reloading: true };
+  } catch {
+    reloading = false;
+    return { reloading: false, skipped: 'storage_error' };
+  }
+}
 function normalizeOrigin(value) {
   if (typeof value !== 'string') return '';
   const trimmed = value.trim();
@@ -1653,13 +1753,13 @@ async function doDebug(tab, args) {
 async function executeCommand(op, args = {}, cancelToken = null) {
   if (op === 'status') {
     return {
-      version: chrome.runtime.getManifest?.().version || '0.2.13',
-      incognitoAllowed: await chrome.extension.isAllowedIncognitoAccess(),
+      version: chrome.runtime.getManifest?.().version || '0.2.14',
+      incognitoAllowed: await getIncognitoAllowed(),
     };
   }
   if (op === 'reload_ext') {
-    setTimeout(() => chrome.runtime.reload(), 200);
-    return { reloading: true };
+    const targetVersion = typeof args?.targetVersion === 'string' ? args.targetVersion : '';
+    return await safeReload(targetVersion, 200);
   }
   if (op === 'cursor_hide') {
     if (args.tabTag) {
@@ -1677,7 +1777,7 @@ async function executeCommand(op, args = {}, cancelToken = null) {
   if (op === 'tabs') {
     const tabs = await inventory();
     const filtered = args.incognito == null ? tabs : tabs.filter(t => t.incognito === args.incognito);
-    return { tabs: filtered, incognitoAllowed: await chrome.extension.isAllowedIncognitoAccess() };
+    return { tabs: filtered, incognitoAllowed: await getIncognitoAllowed() };
   }
   if (op === 'downloads') {
     const query = { orderBy: ['-startTime'], limit: 100 };
@@ -1696,7 +1796,7 @@ async function executeCommand(op, args = {}, cancelToken = null) {
     const url = args.url ? checkUrl(args.url) : 'about:blank';
     let tab;
     if (args.incognito === true) {
-      if (!await chrome.extension.isAllowedIncognitoAccess()) {
+      if (!await getIncognitoAllowed()) {
         throw Error('请在 chrome://extensions 中开启 Nova Chrome 的“允许在无痕模式下运行”');
       }
       const win = await chrome.windows.create({ url, incognito: true });
@@ -2071,7 +2171,9 @@ async function connectPort(port, attempt = 0) {
     try { msg = JSON.parse(event.data); } catch { return; }
     if (msg.type === 'pong') return;
     if (msg.type === 'hello') {
-      conn.binaryFrames = msg.binaryFrames === true;
+      if (typeof msg.binaryFrames === 'boolean') {
+        conn.binaryFrames = msg.binaryFrames;
+      }
       if (Array.isArray(msg.ignoreOrigins)) {
         conn.ignoreOrigins = new Set(msg.ignoreOrigins.map(normalizeOrigin).filter(Boolean));
         if (conn.ignoreOrigins.size) {
@@ -2086,7 +2188,7 @@ async function connectPort(port, attempt = 0) {
         if (pageRuntime !== msg.runtime || (typeof msg.runtimeHash === 'string' && msg.runtimeHash && pageRuntimeHash !== msg.runtimeHash)) {
           pageRuntime = msg.runtime;
           pageRuntimeHash = typeof msg.runtimeHash === 'string' ? msg.runtimeHash : '';
-          void chrome.storage.session.set({ pageRuntime, pageRuntimeHash }).catch(() => {});
+          void chrome.storage?.session?.set?.({ pageRuntime, pageRuntimeHash })?.catch?.(() => {});
           // Force attached tabs to upgrade isolated worlds AND re-register OnNewDocument so future navigations get the new runtime!
           for (const [tabId, st] of tabState.entries()) {
             st.contexts.clear();
@@ -2101,11 +2203,7 @@ async function connectPort(port, attempt = 0) {
       }
       const myVer = chrome.runtime.getManifest?.().version;
       if (msg.version && myVer && newer(msg.version, myVer)) {
-        const stored = await chrome.storage.local.get('reloadedFor').catch(() => ({}));
-        if (stored.reloadedFor !== msg.version) {
-          await chrome.storage.local.set({ reloadedFor: msg.version }).catch(() => {});
-          chrome.runtime.reload();
-        }
+        void safeReload(String(msg.version), 0);
       }
       return;
     }
