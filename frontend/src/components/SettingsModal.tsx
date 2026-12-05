@@ -7,9 +7,12 @@ import { api } from "../ipc";
 import AppearanceLayoutSettings from "./AppearanceLayoutSettings";
 import {
   ALL_AGENT_KINDS,
+  checkAndStageUpdate,
   chromeExtStatus,
   deleteThreads,
+  describeUpdateBadge,
   enabledAgentKinds,
+  formatUpdateSize,
   installChromeExtensionWithJianlai,
   openChromeExtensionQuickGuide,
   refreshRelayStatus,
@@ -146,6 +149,7 @@ export function SettingsModal(props: {
   onClose: () => void;
   initialTab?: SettingsTab;
   onEnterSimpleMode?: () => void;
+  onOpenUpdate?: () => void;
 }) {
   const s = untrack(() => snapshot(state.settings));
   const [chromeDep, setChromeDep] = createSignal<Awaited<ReturnType<typeof api.chromeDependencyStatus>> | null>(null);
@@ -439,8 +443,26 @@ export function SettingsModal(props: {
   };
 
   const [version, setVersion] = createSignal("");
+  const [checking, setChecking] = createSignal(false);
+  const [checkResult, setCheckResult] = createSignal("");
   onSettled(() => {
     void getVersion().then(setVersion);
+  });
+  const checkNow = async () => {
+    setChecking(true);
+    setCheckResult("");
+    try {
+      setCheckResult(await checkAndStageUpdate());
+    } catch (e) {
+      setCheckResult(String(e));
+    } finally {
+      setChecking(false);
+    }
+  };
+  const updatePercent = createMemo(() => {
+    const p = state.updateProgress;
+    if (!p || !p.total) return 0;
+    return Math.min(100, Math.round((p.downloaded / p.total) * 100));
   });
 
   const draftSettings = (): Settings => ({
@@ -1659,7 +1681,56 @@ export function SettingsModal(props: {
               <span class="field-label">版本</span>
               <div class="version-row">
                 <span>Nova Lite v{version() || "…"}（Windows 7 SP1 x64 精简版）</span>
+                <button
+                  type="button"
+                  class="link-btn"
+                  disabled={checking() || state.updateStaging}
+                  onClick={() => void checkNow()}
+                >
+                  {checking() || state.updateStaging ? "检查中…" : "检查更新"}
+                </button>
+                <Show when={state.update?.staged && props.onOpenUpdate}>
+                  <button
+                    type="button"
+                    class="btn primary small"
+                    onClick={() => {
+                      props.onClose();
+                      props.onOpenUpdate?.();
+                    }}
+                  >
+                    {state.update?.uiOnly ? "立即刷新更新" : "立即更新"}
+                    <Show when={describeUpdateBadge(state.update)}>
+                      <span>（{describeUpdateBadge(state.update)}）</span>
+                    </Show>
+                  </button>
+                </Show>
               </div>
+              <Show when={state.updateStaging}>
+                <div class="update-progress">
+                  <div class="update-bar">
+                    <div class="update-bar-fill" style={{ width: `${updatePercent()}%` }} />
+                  </div>
+                  <div class="update-progress-text">
+                    <span>
+                      {state.updateProgress?.phase === "patching"
+                        ? "合成增量补丁"
+                        : state.updateProgress?.phase === "extracting"
+                          ? "解压校验中"
+                          : "正在下载增量更新"}
+                      {state.updateProgress?.total ? ` ${updatePercent()}%` : "…"}
+                    </span>
+                    <Show when={state.updateProgress?.phase === "downloading" && state.updateProgress?.total}>
+                      <span class="update-size">
+                        {formatUpdateSize(state.updateProgress?.downloaded)} /{" "}
+                        {formatUpdateSize(state.updateProgress?.total)}
+                      </span>
+                    </Show>
+                  </div>
+                </div>
+              </Show>
+              <Show when={checkResult()}>
+                <span class="field-hint">{checkResult()}</span>
+              </Show>
             </div>
 
             <div class="field">

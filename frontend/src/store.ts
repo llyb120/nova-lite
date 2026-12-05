@@ -10,6 +10,7 @@ import { rememberPromptDraft, saveSessionDraft, takeSessionDraft } from "./promp
 import { fetchSimpleModeTarget, mergeSimpleModeServerScenes } from "./simpleMode";
 import type {
   AgentKind,
+  ApplyStagedUpdateResult,
   Item,
   LiveUsage,
   ModelChoice,
@@ -27,7 +28,9 @@ import type {
   Thread,
   ThreadMeta,
   TurnEvent,
+  UpdateInfo,
   UpdateOp,
+  UpdateProgress,
 } from "./types";
 import { ALL_AGENT_KINDS, isSupportedAgentKind, SCENES, type ModelTarget, type SceneKey, type SceneModels } from "./types";
 export { ALL_AGENT_KINDS } from "./types";
@@ -149,6 +152,12 @@ interface AppStore {
   homeComposerFocusAt: number;
   theme: ThemePref;
   backendAvailability: Record<string, boolean>;
+  /** GitHub 自动增量更新状态（仅 staged === true 时才在左上角显示就绪角标） */
+  update: UpdateInfo | null;
+  updateStaging: boolean;
+  updateProgress: UpdateProgress | null;
+  /** 后端空闲提示时间戳（update:prompt 触发弹窗） */
+  updatePromptAt: number;
 }
 
 export const [state, setState] = createStore<AppStore>({
@@ -185,6 +194,10 @@ export const [state, setState] = createStore<AppStore>({
   homeComposerFocusAt: 0,
   theme: readThemePref(),
   backendAvailability: {},
+  update: null,
+  updateStaging: false,
+  updateProgress: null,
+  updatePromptAt: 0,
 });
 
 function isThemePref(v: unknown): v is ThemePref {
@@ -426,6 +439,97 @@ export function takePendingNewSessionSeed(): PendingNewSessionSeed | null {
   const seed = state.pendingNewSessionSeed;
   if (seed) queueMicrotask(() => setState((s) => { s.pendingNewSessionSeed = null; }));
   return seed;
+}
+
+const UI_UPDATE_RESTORE_KEY = "nova_lite_ui_update_restore_thread";
+
+/** 将字节数格式化为易读的体积文案（KB / MB） */
+export function formatUpdateSize(bytes?: number | null): string {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes < 1024 * 1024) {
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+  return `${(bytes / 1048576).toFixed(1)} MB`;
+}
+
+/** 生成增量更新模式与体积标签（如「增量补丁 2.3 MB」「前端热更新 890 KB」「应用更新 8.5 MB」） */
+export function describeUpdateBadge(info?: UpdateInfo | null): string {
+  if (!info) return "";
+  const bytes = info.downloadBytes ?? info.size;
+  const sizeText = formatUpdateSize(bytes);
+  const kind = info.uiOnly ? "前端热更新" : info.isDelta ? "增量补丁" : "应用更新";
+  return sizeText ? `${kind} ${sizeText}` : kind;
+}
+
+/** 检查更新并静默下载暂存；返回给用户看的简短提示文案 */
+export async function checkAndStageUpdate(): Promise<string> {
+  const info = await api.checkUpdate();
+  if (!info.hasUpdate) {
+    setState((s) => {
+      s.update = null;
+      s.updateProgress = null;
+    });
+    return "已是最新版本";
+  }
+  if (info.staged) {
+    setState((s) => {
+      s.update = { ...info, staged: true };
+    });
+    return info.uiOnly ? "新版本已就绪，可立即刷新更新" : "新版本已就绪，可重启更新";
+  }
+  setState((s) => {
+    s.update = info;
+    s.updateProgress = null;
+    s.updateStaging = true;
+  });
+  try {
+    const res = await api.downloadStagedUpdate();
+    if (res.ready) {
+      const uiOnly = res.uiOnly ?? info.uiOnly;
+      const downloadBytes = res.downloadBytes ?? info.downloadBytes ?? info.size;
+      setState((s) => {
+        s.update = {
+          ...info,
+          latest: res.version ?? info.latest,
+          buildId: res.buildId ?? info.buildId,
+          downloadBytes,
+          size: downloadBytes,
+          isDelta: res.isDelta ?? info.isDelta,
+          uiOnly,
+          changedComponents: res.changedComponents ?? info.changedComponents,
+          staged: true,
+        };
+      });
+      return uiOnly ? "新版本已下载好，可立即刷新更新" : "新版本已下载好，可重启更新";
+    }
+    return "已是最新版本";
+  } finally {
+    setState((s) => {
+      s.updateStaging = false;
+    });
+  }
+}
+
+/** 应用已下载好的暂存更新：uiOnly 自动刷新页面秒更，含 exe 则交由后端原子替换并重启 */
+export async function applyStagedUpdate(): Promise<ApplyStagedUpdateResult> {
+  reportActivity(true);
+  const currentThreadId = state.currentId;
+  const res = await api.applyStagedUpdate();
+  if (res.applied && res.uiOnly && !res.restarting) {
+    if (currentThreadId) {
+      try {
+        sessionStorage.setItem(UI_UPDATE_RESTORE_KEY, currentThreadId);
+      } catch {
+        // 忽略存储限制
+      }
+    }
+    setState((s) => {
+      s.update = null;
+      s.updateProgress = null;
+    });
+    window.location.reload();
+  }
+  return res;
 }
 
 let lastActivityReport = 0;
@@ -2518,7 +2622,39 @@ export async function initStore() {
         Object.assign(s.relay, e.payload);
       });
     }),
+
+    // GitHub 自动增量更新：检测与静默下载由后端定时器驱动，前端仅响应进度/就绪/空闲提示事件
+    listen<UpdateProgress>("update:progress", (e) => {
+      setState((s) => {
+        s.updateProgress = e.payload;
+      });
+    }),
+    listen<UpdateInfo>("update:available", (e) => {
+      setState((s) => {
+        s.update = { ...e.payload, staged: true };
+        s.updateStaging = false;
+      });
+    }),
+    listen<UpdateInfo>("update:prompt", (e) => {
+      setState((s) => {
+        s.update = { ...e.payload, staged: true };
+        s.updateStaging = false;
+        s.updatePromptAt = Date.now();
+      });
+    }),
   ]);
+
+  // 启动即零联网读取本地暂存状态，若已有暂存就绪版本立刻亮起角标（在线检测交给后端 3s 延迟定时器）
+  void api
+    .getUpdateStatus()
+    .then((info) => {
+      if (info.hasUpdate && info.staged) {
+        setState((s) => {
+          s.update = { ...info, staged: true };
+        });
+      }
+    })
+    .catch(() => {});
 
   const settingsResult = await settingsReady;
   if ("error" in settingsResult) throw settingsResult.error;
@@ -2542,6 +2678,24 @@ export async function initStore() {
   void refreshRelayStatus();
 
   await Promise.all([refreshThreads(), refreshProjects()]);
+
+  // 升级（uiOnly 热刷新或 exe 重启）后自动恢复升级前打开的会话
+  let uiRestoreId: string | null = null;
+  try {
+    uiRestoreId = sessionStorage.getItem(UI_UPDATE_RESTORE_KEY);
+    if (uiRestoreId) sessionStorage.removeItem(UI_UPDATE_RESTORE_KEY);
+  } catch {
+    uiRestoreId = null;
+  }
+  void api
+    .takeRestoreThread()
+    .catch(() => null)
+    .then(async (backendRestoreId) => {
+      const targetId = backendRestoreId || uiRestoreId;
+      if (targetId && !state.currentId && state.threads.some((t) => t.id === targetId)) {
+        await openThread(targetId).catch(() => {});
+      }
+    });
 
   void api
     .getStatus()

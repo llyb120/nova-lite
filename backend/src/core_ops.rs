@@ -313,6 +313,9 @@ pub fn init_runtime(rt: tokio::runtime::Handle) -> CoreHost {
     relay.restart();
     remote::start(core_host.clone());
 
+    // 启动自动增量更新后台协程（原版 Nova 节奏：启动 3s 后每 10 分钟静默检查暂存 + 每 60s 空闲提示）
+    crate::updater::start_background_tasks(core_host.clone());
+
     core_host
 }
 
@@ -3021,6 +3024,13 @@ pub async fn dispatch_rpc(host: &CoreHost, cmd: &str, args: Value) -> Result<Val
             Ok(json!(online))
         }
 
+        // ---- 自动增量更新 ----
+        "get_update_status" => Ok(crate::updater::get_status(host)),
+        "check_update" => crate::updater::check(host).await,
+        "download_staged_update" => crate::updater::download_and_stage(host).await,
+        "apply_staged_update" => crate::updater::apply_staged(host).await,
+        "take_restore_thread" => Ok(json!(crate::updater::take_restore_thread(host))),
+
         // ---- Skills 与操作经验知识图谱 ----
         "list_skills" => to_val(skills::list_skills(&state.config_dir)),
         "get_skills_dir" => Ok(json!(
@@ -3179,6 +3189,12 @@ mod tests {
             backends_availability_payload(host.state()),
             json!({ "availability": { "lyra": true } })
         );
+
+        let update_status = dispatch_rpc(&host, "get_update_status", json!({})).await.unwrap();
+        assert_eq!(update_status["hasUpdate"], json!(false));
+        assert_eq!(update_status["staged"], json!(false));
+        let restore = dispatch_rpc(&host, "take_restore_thread", json!({})).await.unwrap();
+        assert_eq!(restore, Value::Null);
 
         let removed = dispatch_rpc(&host, "list_employees", json!({})).await;
         assert!(removed.unwrap_err().contains("未知或已移除的命令"));

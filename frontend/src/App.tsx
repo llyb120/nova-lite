@@ -7,6 +7,7 @@ import { OnboardingWizard, type OnboardingStep } from "./components/OnboardingWi
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
+import { UpdateModal } from "./components/UpdateModal";
 import "./promptQueue";
 import { scenesReady } from "./types";
 import { selectedChatText } from "./chatSelection";
@@ -76,6 +77,7 @@ function AppToastChip(props: { text: string }) {
 
 export default function App() {
   const [showSettings, setShowSettings] = createSignal(false);
+  const [showUpdate, setShowUpdate] = createSignal(false);
   // Nova Lite 默认自带简易模式：未登录服务端 Token 或服务端模型未就绪时，直接进入 Token 登录引导。
   const needsLogin = () => {
     const s = state.settings;
@@ -97,6 +99,11 @@ export default function App() {
 
   // 侧栏开合跟着会话走：切走时记下、切回来恢复，不在会话之间串。
   createEffect(() => state.currentId, (id) => syncWorkspaceOpen(id));
+
+  // 空闲时后端请求更新（update:prompt）→ 自动弹出更新对话框，由用户选择是否现在更新（首次登录引导期间不叠加打断）。
+  createEffect(() => state.updatePromptAt, (at) => {
+    if (at > 0 && onboardingFlow() === null) setShowUpdate(true);
+  });
 
   onSettled(() => {
     setShortcutRecordingActive(false);
@@ -128,7 +135,7 @@ export default function App() {
       <SkyBackdrop />
       <TitleBar />
       <div class="app-body">
-        <Sidebar onOpenSettings={() => setShowSettings(true)} />
+        <Sidebar onOpenSettings={() => setShowSettings(true)} onOpenUpdate={() => setShowUpdate(true)} />
         <Show when={state.currentId} fallback={<HomeView />}>
           <ChatView />
         </Show>
@@ -147,6 +154,7 @@ export default function App() {
         >
           <SettingsModal
             onClose={() => setShowSettings(false)}
+            onOpenUpdate={() => setShowUpdate(true)}
             onEnterSimpleMode={() => {
               setShowSettings(false);
               setOnboardingFlow("simple");
@@ -154,6 +162,7 @@ export default function App() {
           />
         </Show>
       </Show>
+      <UpdateModal show={showUpdate()} onClose={() => setShowUpdate(false)} />
       <AppToast />
     </div>
   );

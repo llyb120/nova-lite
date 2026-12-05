@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AgentKind,
+  ApplyStagedUpdateResult,
+  DownloadStagedUpdateResult,
   GlobalAgentInstructions,
   HeadlessBrowserView,
   ModelOptions,
@@ -16,6 +18,7 @@ import type {
   Status,
   Thread,
   ThreadMeta,
+  UpdateInfo,
   UsageStats,
 } from "./types";
 import type { Preset } from "./lyraConfig";
@@ -263,4 +266,11 @@ export const api = {
   installSkill: (path: string) => invoke<SkillInfo>("install_skill", { path }),
   removeSkill: (name: string) => invoke<void>("remove_skill", { name }),
   syncSkills: () => invoke<void>("sync_skills"),
+
+  // GitHub 自动增量更新
+  getUpdateStatus: () => invoke<UpdateInfo>("get_update_status"),
+  checkUpdate: () => invoke<UpdateInfo>("check_update"),
+  downloadStagedUpdate: () => invoke<DownloadStagedUpdateResult>("download_staged_update"),
+  applyStagedUpdate: () => invoke<ApplyStagedUpdateResult>("apply_staged_update"),
+  takeRestoreThread: () => invoke<string | null>("take_restore_thread"),
 };

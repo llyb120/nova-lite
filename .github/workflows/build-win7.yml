@@ -158,7 +158,9 @@ jobs:
             '\bkeepawake v',
             '\btauri-winrt-notification v',
             '\bpdf-extract v',
-            '\brcgen v'
+            '\brcgen v',
+            '\bbzip2-sys v',
+            '\bcdivsufsort v'
           )
           $hits = @()
           foreach ($pat in $banned) {
@@ -209,30 +211,106 @@ jobs:
           python scripts/check_win7_pe.py backend/target/x86_64-pc-windows-msvc/release/nova-lite.exe --report release/pe-audit.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Package Win7 portable ZIPs (lite + rg 14.1.0; full + Supermium, Node 12.22.12, Python 3.8.10)
+      - name: Fetch previous latest nova-lite-exe.zip (optional, for binary delta)
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          try {
+            $headers = @{ "User-Agent" = "nova-lite-ci"; "Accept" = "application/vnd.github+json" }
+            if ($env:GH_TOKEN) { $headers["Authorization"] = "Bearer $env:GH_TOKEN" }
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:GH_REPO/releases/tags/latest" -Headers $headers
+            $asset = $rel.assets | Where-Object { $_.name -eq "nova-lite-exe.zip" } | Select-Object -First 1
+            if (-not $asset) {
+              Write-Host "[DELTA] No nova-lite-exe.zip found in 'latest' release yet; skipping binary delta."
+              exit 0
+            }
+            $prevDir = Join-Path $PWD "prev-release"
+            New-Item -ItemType Directory -Force -Path $prevDir | Out-Null
+            $zipPath = Join-Path $prevDir "prev-nova-lite-exe.zip"
+            $dlHeaders = @{ "User-Agent" = "nova-lite-ci" }
+            if ($env:GH_TOKEN) { $dlHeaders["Authorization"] = "Bearer $env:GH_TOKEN" }
+            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -Headers $dlHeaders
+            $extractDir = Join-Path $prevDir "extracted"
+            Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+            $prevExe = Join-Path $extractDir "nova-lite.exe"
+            if (Test-Path $prevExe) {
+              Write-Host "[DELTA] Prepared previous exe: $prevExe ($((Get-Item $prevExe).Length) bytes)"
+              "PREV_EXE_PATH=$prevExe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            } else {
+              Write-Warning "[DELTA] nova-lite.exe missing inside downloaded nova-lite-exe.zip; skipping delta."
+            }
+          } catch {
+            Write-Warning "[DELTA] Unable to fetch previous 'latest' nova-lite-exe.zip (first release or 404): $_"
+          }
+
+      - name: Package Win7 portable ZIPs & incremental update assets
+        id: package
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
+          GH_REF: ${{ github.ref }}
+          GH_REF_NAME: ${{ github.ref_name }}
+          GH_SHA: ${{ github.sha }}
+          GH_REPO: ${{ github.repository }}
           INPUT_BUNDLE_SUPERMIUM: ${{ inputs.bundle_supermium }}
           INPUT_BUNDLE_RUNTIMES: ${{ inputs.bundle_runtimes }}
         run: |
           $ErrorActionPreference = "Stop"
-          $pkgArgs = @("scripts/package_win7.py", "--download-rg")
+          $releaseTag = if ($env:GH_REF -like "refs/tags/v*") { $env:GH_REF_NAME } else { "latest" }
+          $pkgArgs = @(
+            "scripts/package_win7.py",
+            "--download-rg",
+            "--release-tag", $releaseTag,
+            "--commit-sha", $env:GH_SHA,
+            "--repo", $env:GH_REPO
+          )
           $includeSupermium = ($env:EVENT_NAME -eq "push") -or ($env:EVENT_NAME -eq "workflow_dispatch" -and $env:INPUT_BUNDLE_SUPERMIUM -eq "true")
           $includeRuntimes = ($env:EVENT_NAME -eq "push") -or ($env:EVENT_NAME -eq "workflow_dispatch" -and $env:INPUT_BUNDLE_RUNTIMES -eq "true")
           if ($includeSupermium) { $pkgArgs += "--download-supermium" }
           if ($includeRuntimes) { $pkgArgs += "--download-runtimes" }
+          if ($env:PREV_EXE_PATH -and (Test-Path $env:PREV_EXE_PATH)) {
+            $pkgArgs += @("--prev-exe", $env:PREV_EXE_PATH)
+          }
           Write-Host "Running: python $($pkgArgs -join ' ')"
           python @pkgArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Upload release artifacts & PE audit report
+          # Build exact existing release file list so fail_on_unmatched_files=true works with 0 or N delta patches.
+          $required = @(
+            "release/nova-lite-exe.zip",
+            "release/nova-lite-ui.zip",
+            "release/nova-lite-ext.zip",
+            "release/update-manifest.json",
+            "release/pe-audit.txt"
+          )
+          foreach ($req in $required) {
+            if (-not (Test-Path $req)) { throw "Required release asset missing: $req" }
+          }
+          $releaseFiles = @(
+            @(Get-ChildItem -Path "release" -Filter "nova-lite-*.zip" | ForEach-Object { "release/$($_.Name)" })
+            @(Get-ChildItem -Path "release" -Filter "nova-lite-delta-*.patch" -ErrorAction SilentlyContinue | ForEach-Object { "release/$($_.Name)" })
+            "release/update-manifest.json"
+            "release/pe-audit.txt"
+          ) | Where-Object { $_ }
+          Write-Host "Release assets ($($releaseFiles.Count)):"
+          $releaseFiles | ForEach-Object { Write-Host "  - $_" }
+          "release_files<<EOF" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $releaseFiles | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "EOF" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload release artifacts & incremental update assets
         uses: actions/upload-artifact@v4
         with:
           name: nova-lite-win7-x64
           path: |
-            release/nova-lite-win7-x64-*.zip
+            release/nova-lite-*.zip
+            release/nova-lite-delta-*.patch
+            release/update-manifest.json
             release/pe-audit.txt
           if-no-files-found: error
 
@@ -262,12 +340,38 @@ jobs:
             ### Assets
             - `nova-lite-win7-x64-full-*.zip`: All-in-one portable package (Supermium x64, ripgrep 14.1.0, Node.js 12.22.12 LTS, Python 3.8.10 + pip).
             - `nova-lite-win7-x64-lite-*.zip`: Lightweight portable package (`nova-lite.exe`, UI, `nova-chrome` extension, ripgrep 14.1.0).
+            - `nova-lite-exe.zip`, `nova-lite-ui.zip`, `nova-lite-ext.zip`, `nova-lite-delta-*.patch`, `update-manifest.json`: Incremental auto-update component packages, binary delta patch, and manifest.
             - `pe-audit.txt`: Automated Win7 SP1 x64 PE Subsystem & Import Table audit report.
-          files: |
-            release/nova-lite-win7-x64-*.zip
-            release/pe-audit.txt
+          files: ${{ steps.package.outputs.release_files }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prune stale delta patches on rolling 'latest' Release
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          try {
+            $manifest = Get-Content -Raw "release/update-manifest.json" | ConvertFrom-Json
+            $keep = @()
+            if ($manifest.deltas) {
+              $keep = @($manifest.deltas | ForEach-Object { $_.asset })
+            }
+            $headers = @{ "User-Agent" = "nova-lite-ci"; "Accept" = "application/vnd.github+json" }
+            if ($env:GH_TOKEN) { $headers["Authorization"] = "Bearer $env:GH_TOKEN" }
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:GH_REPO/releases/tags/latest" -Headers $headers
+            $stale = @($rel.assets | Where-Object { $_.name -like "nova-lite-delta-*.patch" -and ($_.name -notin $keep) })
+            foreach ($a in $stale) {
+              Write-Host "[PRUNE] Deleting stale delta patch asset: $($a.name) (id=$($a.id))"
+              Invoke-RestMethod -Method Delete -Uri "https://api.github.com/repos/$env:GH_REPO/releases/assets/$($a.id)" -Headers $headers | Out-Null
+            }
+            Write-Host "[PRUNE] Kept $($keep.Count) active delta(s), pruned $($stale.Count) stale delta asset(s)."
+          } catch {
+            Write-Warning "[PRUNE] Failed to prune stale delta patches (non-fatal): $_"
+          }
 
       - name: Publish GitHub Release on tag push
         if: startsWith(github.ref, 'refs/tags/v')
@@ -276,8 +380,6 @@ jobs:
           generate_release_notes: true
           make_latest: true
           fail_on_unmatched_files: true
-          files: |
-            release/nova-lite-win7-x64-*.zip
-            release/pe-audit.txt
+          files: ${{ steps.package.outputs.release_files }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

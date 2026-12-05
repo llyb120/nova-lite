@@ -5,11 +5,115 @@
 )]
 
 use nova_lite::http_api::{build_router, resolve_ui_dir, ApiState, LifecycleController};
-use nova_lite::{core_ops, host, launcher, path_env};
+use nova_lite::{core_ops, host, launcher, path_env, updater};
 use rand_core::{OsRng, RngCore};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use tokio::net::TcpListener;
+
+enum InternalSubcommand {
+    MakeDelta {
+        old_path: PathBuf,
+        new_path: PathBuf,
+        patch_path: PathBuf,
+    },
+    ApplyUpdate(updater::ApplyUpdateArgs),
+}
+
+fn parse_internal_subcommand() -> Result<Option<InternalSubcommand>, String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(first) = args.first().map(String::as_str) else {
+        return Ok(None);
+    };
+
+    match first {
+        "--make-delta" => {
+            if args.len() != 4 {
+                return Err(
+                    "用法：nova-lite --make-delta <old_exe> <new_exe> <out_patch>".to_string(),
+                );
+            }
+            Ok(Some(InternalSubcommand::MakeDelta {
+                old_path: PathBuf::from(&args[1]),
+                new_path: PathBuf::from(&args[2]),
+                patch_path: PathBuf::from(&args[3]),
+            }))
+        }
+        "--apply-update" => {
+            let mut target_dir: Option<PathBuf> = None;
+            let mut staging_dir: Option<PathBuf> = None;
+            let mut parent_pid: u32 = 0;
+            let mut relaunch = false;
+
+            let mut idx = 1;
+            while idx < args.len() {
+                let arg = args[idx].as_str();
+                match arg {
+                    "--target-dir" => {
+                        let val = args
+                            .get(idx + 1)
+                            .ok_or_else(|| "缺少 --target-dir 参数值".to_string())?;
+                        target_dir = Some(PathBuf::from(val));
+                        idx += 2;
+                    }
+                    "--staging-dir" => {
+                        let val = args
+                            .get(idx + 1)
+                            .ok_or_else(|| "缺少 --staging-dir 参数值".to_string())?;
+                        staging_dir = Some(PathBuf::from(val));
+                        idx += 2;
+                    }
+                    "--parent-pid" => {
+                        let val = args
+                            .get(idx + 1)
+                            .ok_or_else(|| "缺少 --parent-pid 参数值".to_string())?;
+                        parent_pid = val
+                            .trim()
+                            .parse::<u32>()
+                            .map_err(|e| format!("无效的 --parent-pid '{val}'：{e}"))?;
+                        idx += 2;
+                    }
+                    "--relaunch" => {
+                        relaunch = true;
+                        idx += 1;
+                    }
+                    other => {
+                        if let Some(val) = other.strip_prefix("--target-dir=") {
+                            target_dir = Some(PathBuf::from(val));
+                        } else if let Some(val) = other.strip_prefix("--staging-dir=") {
+                            staging_dir = Some(PathBuf::from(val));
+                        } else if let Some(val) = other.strip_prefix("--parent-pid=") {
+                            parent_pid = val
+                                .trim()
+                                .parse::<u32>()
+                                .map_err(|e| format!("无效的 --parent-pid '{val}'：{e}"))?;
+                        } else {
+                            return Err(format!("--apply-update 不识别的参数：{other}"));
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+
+            let target_dir = target_dir
+                .filter(|p| !p.as_os_str().is_empty())
+                .ok_or_else(|| "缺少 --target-dir".to_string())?;
+            let staging_dir = staging_dir
+                .filter(|p| !p.as_os_str().is_empty())
+                .ok_or_else(|| "缺少 --staging-dir".to_string())?;
+
+            Ok(Some(InternalSubcommand::ApplyUpdate(
+                updater::ApplyUpdateArgs {
+                    target_dir,
+                    staging_dir,
+                    parent_pid,
+                    relaunch,
+                },
+            )))
+        }
+        _ => Ok(None),
+    }
+}
 
 struct CliOptions {
     port: u16,
@@ -90,6 +194,33 @@ fn main() {
         )
         .try_init();
 
+    // Intercept internal updater submodes BEFORE acquiring the single-instance GUI mutex.
+    match parse_internal_subcommand() {
+        Ok(Some(InternalSubcommand::MakeDelta {
+            old_path,
+            new_path,
+            patch_path,
+        })) => {
+            if let Err(err) = updater::make_delta_file(&old_path, &new_path, &patch_path) {
+                eprintln!("[updater] --make-delta failed: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Ok(Some(InternalSubcommand::ApplyUpdate(args))) => {
+            if let Err(err) = updater::run_apply_update_cli(args) {
+                eprintln!("[updater] --apply-update failed: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!("[updater] {err}");
+            std::process::exit(2);
+        }
+    }
+
     let cli = parse_cli();
 
     // Enforce single GUI instance in release desktop mode; allow parallel runs in debug / --no-launch.
@@ -104,6 +235,11 @@ fn main() {
 
     launcher::init_dpi_awareness();
     path_env::init_process_path();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(app_dir) = exe.parent() {
+            updater::cleanup_old_backups(app_dir);
+        }
+    }
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()

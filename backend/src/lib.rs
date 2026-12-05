@@ -37,6 +37,7 @@ pub mod sys_notify;
 pub mod thread_storage;
 pub mod threads;
 pub mod tool_experience;
+pub mod updater;
 pub mod usage;
 pub mod visual_guard;
 pub mod win32_capture;

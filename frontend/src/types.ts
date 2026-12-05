@@ -464,3 +464,62 @@ export interface TurnEvent {
   running: boolean;
   stopReason?: string | null;
 }
+
+export type UpdateComponent = "exe" | "ui" | "ext";
+
+/** 更新检查结果（对齐后端 updater.rs UpdateInfo） */
+export interface UpdateInfo {
+  current: string;
+  currentVersion: string;
+  currentSha?: string;
+  latest?: string;
+  buildId?: string;
+  releaseTag?: string;
+  releaseNotes?: string;
+  publishedAt?: string;
+  hasUpdate: boolean;
+  /** true 时才展示角标与「立即更新 / 立即刷新更新」 */
+  staged: boolean;
+  /** 等于 downloadBytes，兼容原版字段 */
+  size?: number;
+  /** 本次增量实际需下载字节数 */
+  downloadBytes?: number;
+  /** 是否命中 exe 二进制差分补丁 */
+  isDelta?: boolean;
+  /** true = 仅 ui（或 ui+ext）变更，免重启热更新 */
+  uiOnly?: boolean;
+  changedComponents?: UpdateComponent[];
+  downloadUrl?: string;
+}
+
+/** 增量下载暂存返回结果（download_staged_update） */
+export interface DownloadStagedUpdateResult {
+  ready: boolean;
+  hasUpdate: boolean;
+  version?: string;
+  buildId?: string;
+  downloadBytes?: number;
+  isDelta?: boolean;
+  uiOnly?: boolean;
+  changedComponents?: UpdateComponent[];
+}
+
+/** 应用暂存更新返回结果（apply_staged_update） */
+export interface ApplyStagedUpdateResult {
+  applied: boolean;
+  restarting: boolean;
+  uiOnly: boolean;
+  version?: string;
+  buildId?: string;
+}
+
+/** 更新下载/安装进度（update:progress 事件） */
+export interface UpdateProgress {
+  phase: "downloading" | "patching" | "extracting" | "staged" | "applying" | "restarting";
+  downloaded: number;
+  total: number;
+  version?: string;
+  buildId?: string;
+  isDelta?: boolean;
+  uiOnly?: boolean;
+}

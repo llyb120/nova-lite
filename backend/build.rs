@@ -2,6 +2,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -9,7 +10,13 @@ fn main() {
     println!("cargo:rerun-if-env-changed=YY_THUNKS_OBJ");
     println!("cargo:rerun-if-env-changed=VC_LTL_LIB_DIR");
     println!("cargo:rerun-if-env-changed=NOVA_CONSOLE_SUBSYSTEM");
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+    println!("cargo:rerun-if-env-changed=NOVA_BUILD_SHA");
+    println!("cargo:rerun-if-env-changed=NOVA_BUILD_TIME");
     println!("cargo:rustc-check-cfg=cfg(nova_console_subsystem)");
+
+    let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    emit_build_metadata(&manifest_dir);
 
     let console_mode = matches!(
         env::var("NOVA_CONSOLE_SUBSYSTEM").ok().as_deref(),
@@ -25,7 +32,6 @@ fn main() {
     }
 
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
-    let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let manifest_path = manifest_dir.join("app.manifest");
 
     match target_env.as_str() {
@@ -33,6 +39,65 @@ fn main() {
         "gnu" => configure_gnu(&manifest_path),
         _ => {}
     }
+}
+
+fn emit_build_metadata(manifest_dir: &Path) {
+    let git_head = manifest_dir.join("..").join(".git").join("HEAD");
+    if git_head.is_file() {
+        println!("cargo:rerun-if-changed={}", git_head.display());
+    }
+
+    let build_sha = env::var("NOVA_BUILD_SHA")
+        .ok()
+        .or_else(|| env::var("GITHUB_SHA").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(manifest_dir)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "dev".to_string());
+
+    let build_time = env::var("NOVA_BUILD_TIME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(utc_iso8601_now);
+
+    println!("cargo:rustc-env=NOVA_BUILD_SHA={build_sha}");
+    println!("cargo:rustc-env=NOVA_BUILD_TIME={build_time}");
+}
+
+/// Format current UTC timestamp as ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`) with zero external crates.
+fn utc_iso8601_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant's civil_from_days algorithm (exact proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 fn configure_msvc(manifest_path: &Path, console_mode: bool) {

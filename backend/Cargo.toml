@@ -50,6 +50,11 @@ base64 = "0.22"
 hex = "0.4"
 sha2 = "0.10"
 flate2 = "1"
+# 100% pure-Rust binary diff/patch for incremental auto-updates (zero C compiler, zero bzip2-sys, zero Win8+ APIs):
+# bidiff/bipatch use pure-Rust `divsufsort` + `rayon`; bzip2 0.6 defaults to pure-Rust `libbz2-rs-sys` (`rust-allocator`).
+bidiff = "1"
+bipatch = "1"
+bzip2 = "0.6"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "bmp", "png", "webp"] }
 regex = "1"
@@ -146,4 +151,16 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.divsufsort]
+opt-level = 3
+
+[profile.dev.package.bidiff]
+opt-level = 3
+
+[profile.dev.package.bipatch]
+opt-level = 3
+
+[profile.dev.package.libbz2-rs-sys]
 opt-level = 3

@@ -8,6 +8,7 @@ import { chainGroupAnchor, latestFireStage } from "../threadDisplay";
 import type { ThreadMeta } from "../types";
 import {
   chainUnreadTurns,
+  checkAndStageUpdate,
   deleteProjectThreads,
   deleteThread,
   markThreadSwitchPointerDown,
@@ -32,6 +33,7 @@ import {
   IconBroadcast,
   IconChevron,
   IconChevronLeft,
+  IconDownload,
   IconFolder,
   IconGear,
   IconLyra,
@@ -64,7 +66,7 @@ function fmtTime(ts: number): string {
   return d.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" });
 }
 
-export function Sidebar(props: { onOpenSettings: () => void }) {
+export function Sidebar(props: { onOpenSettings: () => void; onOpenUpdate: () => void }) {
   const [hovered, setHovered] = createSignal(false);
   let hoverTimer: number | undefined;
   const cancelHover = () => {
@@ -82,21 +84,40 @@ export function Sidebar(props: { onOpenSettings: () => void }) {
   const [keyboardFocus, setKeyboardFocus] = createSignal(false);
   const sidebarOpen = () => !collapsed() || hovered() || keyboardFocus() || !!menu();
   const [version, setVersion] = createSignal("");
-  const [versionEl, setVersionEl] = createSignal<HTMLSpanElement>();
-  createEffect(versionEl, (el) => {
-    const spacer = el?.closest(".brand")?.querySelector(".brand-spacer");
-    if (!el || !spacer) return;
-    const sync = () => el.classList.toggle("is-inline", el.getBoundingClientRect().right <= spacer.getBoundingClientRect().right);
+  const [versionButton, setVersionButton] = createSignal<HTMLButtonElement>();
+  createEffect(versionButton, (button) => {
+    const spacer = button?.closest(".brand")?.querySelector(".brand-spacer");
+    if (!button || !spacer) return;
+    const sync = () =>
+      button.classList.toggle("is-inline", button.getBoundingClientRect().right <= spacer.getBoundingClientRect().right);
     const observer = new ResizeObserver(sync);
     observer.observe(spacer);
-    observer.observe(el);
+    observer.observe(button);
     sync();
     return () => observer.disconnect();
   });
+  let updateCheckTimer: number | undefined;
+  let updateCheckClick = 0;
 
   onSettled(() => {
     void getVersion().then(setVersion);
   });
+  onCleanup(() => {
+    updateCheckClick += 1;
+    if (updateCheckTimer !== undefined) window.clearTimeout(updateCheckTimer);
+  });
+
+  const checkUpdateSilently = () => {
+    const click = ++updateCheckClick;
+    if (updateCheckTimer !== undefined) window.clearTimeout(updateCheckTimer);
+    updateCheckTimer = window.setTimeout(() => {
+      updateCheckTimer = undefined;
+      if (click !== updateCheckClick) return;
+      void checkAndStageUpdate().catch(() => {
+        // 静默检查失败不打断当前操作
+      });
+    }, 300);
+  };
 
   const openHome = () => openNewSession();
 
@@ -466,6 +487,25 @@ export function Sidebar(props: { onOpenSettings: () => void }) {
             </Show>
           </button>
           <div class="sidebar-rail-spacer" />
+          <Show when={state.update?.staged || state.updateStaging}>
+            <button
+              type="button"
+              class={`sidebar-rail-update ${state.updateStaging ? "busy" : "ready"}`}
+              title={
+                state.updateStaging
+                  ? "正在下载新版本…"
+                  : state.update?.uiOnly
+                    ? "新版本已就绪，点击刷新更新"
+                    : "新版本已就绪，点击更新"
+              }
+              aria-label={state.updateStaging ? "正在下载新版本" : "新版本已就绪，点击更新"}
+              onClick={props.onOpenUpdate}
+            >
+              <Show when={state.updateStaging} fallback={<IconDownload size={18} />}>
+                <span class="spinner small" />
+              </Show>
+            </button>
+          </Show>
           <button title="设置" aria-label="设置" onClick={props.onOpenSettings}>
             <IconGear size={18} />
           </button>
@@ -490,9 +530,15 @@ export function Sidebar(props: { onOpenSettings: () => void }) {
                   <div class="brand-text">
                     <span class="brand-name">Nova Lite</span>
                     <Show when={version()}>
-                      <span class="brand-version" ref={setVersionEl}>
+                      <button
+                        type="button"
+                        class="brand-version"
+                        ref={setVersionButton}
+                        title="点击静默检查更新"
+                        onClick={checkUpdateSilently}
+                      >
                         v{version()}
-                      </span>
+                      </button>
                     </Show>
                   </div>
                   <span class="brand-spacer" />
@@ -511,6 +557,25 @@ export function Sidebar(props: { onOpenSettings: () => void }) {
                       onClick={props.onOpenSettings}
                     >
                       <IconBroadcast size={14} />
+                    </button>
+                  </Show>
+                  <Show when={state.update?.staged || state.updateStaging}>
+                    <button
+                      type="button"
+                      class={`head-badge update ${state.updateStaging ? "busy" : "ready"}`}
+                      title={
+                        state.updateStaging
+                          ? "正在下载新版本…"
+                          : state.update?.uiOnly
+                            ? "新版本已就绪，点击刷新更新"
+                            : "新版本已就绪，点击更新"
+                      }
+                      aria-label={state.updateStaging ? "正在下载新版本" : "新版本已就绪，点击更新"}
+                      onClick={props.onOpenUpdate}
+                    >
+                      <Show when={state.updateStaging} fallback={<IconDownload size={14} />}>
+                        <span class="spinner small" />
+                      </Show>
                     </button>
                   </Show>
                   <button

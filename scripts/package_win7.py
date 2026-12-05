@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """
-Assemble Nova Lite Windows 7 SP1 x64 portable packages:
+Assemble Nova Lite Windows 7 SP1 x64 portable packages & incremental update assets:
   - release/nova-lite-win7-x64-lite-{version}.zip
       nova-lite.exe + ui/ + extensions/nova-chrome/ + runtimes/bin/rg.exe (ripgrep 14.1.0) + README.md
   - release/nova-lite-win7-x64-full-{version}.zip
       above + supermium/ (portable Supermium x64) + runtimes/node/ (Node 12.22.12 LTS x64)
             + runtimes/python/ (Python 3.8.10 x64 + pip)
+  - release/nova-lite-exe.zip       (nova-lite.exe)
+  - release/nova-lite-ui.zip        (ui/...)
+  - release/nova-lite-ext.zip       (extensions/nova-chrome/...)
+  - release/nova-lite-delta-<old8>-to-<new8>.patch  (optional binary delta via `nova-lite.exe --make-delta`)
+  - release/update-manifest.json    (schemaVersion 1 incremental update manifest)
 
 Directory layout matches `backend/src/path_env.rs::bundled_runtime_path` (`runtimes/bin`,
 `runtimes/node`, `runtimes/python`, `runtimes/python/Scripts`) and `backend/src/launcher.rs` (`supermium/`).
@@ -18,16 +23,19 @@ import json
 import os
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import urllib.request
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 from check_win7_pe import audit_pe, parse_pe
 
 ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_REPO = "llyb120/nova-lite"
 
 # Final official Windows 7 SP1 x64 runtimes & tools.
 # ripgrep 14.1.0 MSVC x64: last official release before Rust 1.78+ Win8+ std imports;
@@ -52,6 +60,62 @@ def sha256_file(path: Path) -> str:
         while chunk := f.read(1024 * 1024):
             sha.update(chunk)
     return sha.hexdigest().lower()
+
+
+def tree_sha256(root_dir: Path) -> str:
+    """
+    Deterministic directory tree SHA-256 (byte-identical to `backend/src/updater.rs::tree_sha256`):
+      1. Collect all regular files recursively; POSIX relative path with `/` (no leading `./` or `/`).
+      2. Sort ascending by UTF-8 byte order (`rel_path.encode("utf-8")`).
+      3. Feed `rel_path_utf8 + b"\\0" + u64_be(len(file_bytes)) + file_bytes` into a single SHA-256.
+      4. Return lowercase 64-char hex.
+    """
+    if not root_dir.is_dir():
+        raise FileNotFoundError(f"Directory not found for tree_sha256: {root_dir}")
+    entries: list[tuple[str, Path]] = []
+    for path in root_dir.rglob("*"):
+        if path.is_file():
+            rel = path.relative_to(root_dir).as_posix()
+            entries.append((rel, path))
+    entries.sort(key=lambda item: item[0].encode("utf-8"))
+
+    sha = hashlib.sha256()
+    for rel, path in entries:
+        size = path.stat().st_size
+        sha.update(rel.encode("utf-8"))
+        sha.update(b"\x00")
+        sha.update(struct.pack(">Q", size))
+        read_total = 0
+        with path.open("rb") as f:
+            while chunk := f.read(1024 * 1024):
+                sha.update(chunk)
+                read_total += len(chunk)
+        if read_total != size:
+            raise IOError(f"File changed while hashing: {path} ({read_total} != {size})")
+    return sha.hexdigest().lower()
+
+
+def detect_commit_sha() -> str:
+    env_sha = (os.environ.get("NOVA_BUILD_SHA") or os.environ.get("GITHUB_SHA") or "").strip()
+    if env_sha:
+        return env_sha
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return "dev"
+
+
+def utc_iso8601_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def read_version() -> str:
@@ -484,6 +548,168 @@ def build_zip(
     print(f"[OK] Packaged {out_path} ({size_mb:.1f} MiB)")
 
 
+def release_asset_url(repo: str, release_tag: str, asset_name: str) -> str:
+    return f"https://github.com/{repo}/releases/download/{release_tag}/{asset_name}"
+
+
+def write_single_zip(out_path: Path, writer_fn, required_members: tuple[str, ...]) -> int:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    staged = out_path.with_suffix(".zip.tmp")
+    if staged.exists():
+        staged.unlink()
+    with zipfile.ZipFile(staged, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        writer_fn(zf)
+    with zipfile.ZipFile(staged, "r") as zf:
+        bad = zf.testzip()
+        if bad is not None:
+            raise ValueError(f"ZIP CRC error on member {bad} in {out_path.name}")
+        names = set(zf.namelist())
+        for req in required_members:
+            if req not in names:
+                raise ValueError(f"Component ZIP {out_path.name} missing required entry: {req}")
+    staged.replace(out_path)
+    size = out_path.stat().st_size
+    print(f"[OK] Component {out_path} ({size / (1024 * 1024):.2f} MiB)")
+    return size
+
+
+def build_incremental_assets(
+    out_dir: Path,
+    exe_path: Path,
+    ui_dir: Path,
+    ext_dir: Path,
+    *,
+    version: str,
+    commit_sha: str,
+    release_tag: str,
+    repo: str,
+    release_notes: str,
+    published_at: str,
+    prev_exes: list[Path],
+) -> Path:
+    if not (ext_dir / "manifest.json").is_file():
+        raise FileNotFoundError(f"Missing extension manifest.json under: {ext_dir}")
+
+    exe_asset = "nova-lite-exe.zip"
+    ui_asset = "nova-lite-ui.zip"
+    ext_asset = "nova-lite-ext.zip"
+
+    exe_zip_size = write_single_zip(
+        out_dir / exe_asset,
+        lambda zf: zf.write(exe_path, "nova-lite.exe"),
+        ("nova-lite.exe",),
+    )
+    ui_zip_size = write_single_zip(
+        out_dir / ui_asset,
+        lambda zf: add_tree(zf, ui_dir, "ui"),
+        ("ui/index.html",),
+    )
+    ext_zip_size = write_single_zip(
+        out_dir / ext_asset,
+        lambda zf: add_tree(zf, ext_dir, "extensions/nova-chrome"),
+        ("extensions/nova-chrome/manifest.json",),
+    )
+
+    exe_sha = sha256_file(exe_path)
+    ui_sha = tree_sha256(ui_dir)
+    ext_sha = tree_sha256(ext_dir)
+
+    deltas: list[dict[str, object]] = []
+    seen_prev: set[str] = set()
+    for prev_path in prev_exes:
+        if not prev_path.is_file():
+            print(f"[DELTA SKIP] Previous exe not found: {prev_path}")
+            continue
+        prev_sha = sha256_file(prev_path)
+        if prev_sha == exe_sha:
+            print(f"[DELTA SKIP] Previous exe SHA-256 equals current exe ({exe_sha[:8]})")
+            continue
+        if prev_sha in seen_prev:
+            continue
+        seen_prev.add(prev_sha)
+
+        patch_asset = f"nova-lite-delta-{prev_sha[:8]}-to-{exe_sha[:8]}.patch"
+        patch_path = out_dir / patch_asset
+        staged_patch = patch_path.with_suffix(".patch.tmp")
+        staged_patch.unlink(missing_ok=True)
+        cmd = [str(exe_path), "--make-delta", str(prev_path), str(exe_path), str(staged_patch)]
+        print(f"Generating binary delta: {patch_asset}")
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300,
+        )
+        if res.returncode != 0 or not staged_patch.is_file() or not staged_patch.stat().st_size:
+            staged_patch.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"Failed to generate binary delta via {cmd} (rc={res.returncode})\n"
+                f"STDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+            )
+        staged_patch.replace(patch_path)
+        patch_size = patch_path.stat().st_size
+        patch_sha = sha256_file(patch_path)
+        ratio = (patch_size / exe_zip_size * 100.0) if exe_zip_size else 0.0
+        print(
+            f"[OK] Delta {patch_path} ({patch_size / (1024 * 1024):.2f} MiB, "
+            f"{ratio:.1f}% of {exe_asset})"
+        )
+        deltas.append(
+            {
+                "component": "exe",
+                "fromSha256": prev_sha,
+                "toSha256": exe_sha,
+                "patchSha256": patch_sha,
+                "size": patch_size,
+                "asset": patch_asset,
+                "url": release_asset_url(repo, release_tag, patch_asset),
+            }
+        )
+
+    short_sha = commit_sha[:7] if commit_sha and commit_sha != "dev" else "dev"
+    build_id = f"{version}+{short_sha}"
+    manifest = {
+        "schemaVersion": 1,
+        "version": version,
+        "buildId": build_id,
+        "commitSha": commit_sha,
+        "publishedAt": published_at,
+        "releaseTag": release_tag,
+        "releaseNotes": release_notes,
+        "components": {
+            "exe": {
+                "sha256": exe_sha,
+                "size": exe_zip_size,
+                "asset": exe_asset,
+                "url": release_asset_url(repo, release_tag, exe_asset),
+            },
+            "ui": {
+                "sha256": ui_sha,
+                "size": ui_zip_size,
+                "asset": ui_asset,
+                "url": release_asset_url(repo, release_tag, ui_asset),
+            },
+            "ext": {
+                "sha256": ext_sha,
+                "size": ext_zip_size,
+                "asset": ext_asset,
+                "url": release_asset_url(repo, release_tag, ext_asset),
+            },
+        },
+        "deltas": deltas,
+    }
+
+    manifest_path = out_dir / "update-manifest.json"
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    print(f"[OK] Manifest {manifest_path} (buildId={build_id}, deltas={len(deltas)})")
+    return manifest_path
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Package Nova Lite Windows 7 SP1 x64 portable ZIPs")
     ap.add_argument(
@@ -511,6 +737,38 @@ def main() -> int:
         help="Output directory for release ZIPs",
     )
     ap.add_argument("--version", default="", help="Override version string")
+    ap.add_argument(
+        "--prev-exe",
+        type=Path,
+        action="append",
+        default=[],
+        help="Path to previous nova-lite.exe for generating binary delta patch (repeatable)",
+    )
+    ap.add_argument(
+        "--release-tag",
+        default="latest",
+        help="Target GitHub Release tag embedded in update-manifest.json asset URLs (default: latest)",
+    )
+    ap.add_argument(
+        "--commit-sha",
+        default="",
+        help="Git commit SHA embedded in update-manifest.json (defaults to GITHUB_SHA or git rev-parse HEAD)",
+    )
+    ap.add_argument(
+        "--repo",
+        default=DEFAULT_REPO,
+        help=f"GitHub owner/repo embedded in update-manifest.json URLs (default: {DEFAULT_REPO})",
+    )
+    ap.add_argument(
+        "--release-notes",
+        default="",
+        help="Optional release notes string embedded in update-manifest.json",
+    )
+    ap.add_argument(
+        "--published-at",
+        default="",
+        help="Optional ISO-8601 UTC timestamp embedded in update-manifest.json (default: now)",
+    )
     ap.add_argument(
         "--rg-exe",
         type=Path,
@@ -567,6 +825,11 @@ def main() -> int:
         sys.exit(f"[FAIL] Expected x64 PE binary, got {pe_info['machine_name']}")
 
     version = args.version.strip() or read_version()
+    commit_sha = args.commit_sha.strip() or detect_commit_sha()
+    release_tag = args.release_tag.strip() or "latest"
+    repo = args.repo.strip() or DEFAULT_REPO
+    published_at = args.published_at.strip() or utc_iso8601_now()
+
     want_full = (
         args.supermium_dir is not None
         or args.download_supermium
@@ -614,6 +877,20 @@ def main() -> int:
                 runtimes_dir=rt_dir,
                 rg_exe=rg_exe,
             )
+
+        build_incremental_assets(
+            args.out_dir,
+            args.exe,
+            args.ui_dir,
+            args.ext_dir,
+            version=version,
+            commit_sha=commit_sha,
+            release_tag=release_tag,
+            repo=repo,
+            release_notes=args.release_notes,
+            published_at=published_at,
+            prev_exes=args.prev_exe,
+        )
 
     return 0
 
